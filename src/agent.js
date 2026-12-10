@@ -6,7 +6,7 @@ const { google } = require('googleapis');
 const { findDeltaParts, routeCatalog, deltaReply } = require('./delta-inventory');
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-const BOT_VERSION = '2026-12-10-delta-inventory-volume';
+const BOT_VERSION = '2026-12-10-manual-orders-and-social-replies';
 console.log(`[BOT VERSION] ${BOT_VERSION}`);
 
 // ── Business rules ──────────────────────────────────────────────────────────
@@ -23,7 +23,7 @@ const BIZ = {
   balancing: 35,       // optional — only for steer/front tires
   freeDeliveryZone: 'área de Miami',
   weeklyDeliveryZone: 'West Palm Beach los jueves',
-  phone: '+1 (786) 518-5105',  // internal only — do not share in chat
+  phone: '+1 (786) 518-5105',  // public WhatsApp for social inquiries
   contactChannel: 'WhatsApp chat',
   address: '12301 NW 116th Ave, Suite 106, Medley FL 33178',  // warehouse/office
   serviceAddress: '9710 NW 114 Way Bay#1, Medley FL 33178',      // service center for mounting
@@ -105,6 +105,7 @@ function updateLeadEmail(phone, email) {
 }
 
 // ── Google Sheets conversation logger ───────────────────────────────────────
+const SHEETS_ORDER_LOGGING_ENABLED = process.env.GOOGLE_SHEETS_ORDERS_ENABLED === 'true';
 const SHEET_ID  = process.env.GOOGLE_SHEET_ID;
 const SHEET_LEADS_TAB  = 'Pedidos';
 
@@ -144,9 +145,10 @@ async function ensureLeadsSheetHeaders() {
     console.error('Leads sheet header error:', e.message);
   }
 }
-ensureLeadsSheetHeaders().catch(() => {});
+if (SHEETS_ORDER_LOGGING_ENABLED) ensureLeadsSheetHeaders().catch(() => {});
 
 async function logOrderToSheet({ name, company, address, phone, email, order, total, modalidad, promo }) {
+  if (!SHEETS_ORDER_LOGGING_ENABLED) return false;
   try {
     const sheets = await getSheetsClient();
     const row = [
@@ -1388,9 +1390,46 @@ function handleDeltaInquiry(text, session) {
   });
 }
 
+function socialReply(text) {
+  const normalized = normalizeProductText(text);
+  const english = isEnglishMessage(text)
+    || /\b(?:what|where|when|how much|price|pricing|quote|hours|location|address|open|in stock|do you)\b/.test(normalized);
+  const number = BIZ.phone.replace(/\D/g, '');
+  const whatsApp = `WhatsApp ${BIZ.phone}: https://wa.me/${number}`;
+  const wantsSales = /\b(?:precios?|cuanto (?:cuesta|sale|vale|cobran|por)|cotiz\w*|costo|stock|disponib\w*|existencias?|comprar|pedido|reserv\w*|promoci\w*|ofertas?|financ\w*|price\w*|quote\w*|how much|availability|in stock|order|buy|reserve|deal\w*)\b/.test(normalized)
+    || Boolean(extractTireSize(text));
+  if (wantsSales) {
+    return english ? `For prices, availability or a quote, please contact us on ${whatsApp}.`
+      : `Para consultar precios, disponibilidad o pedir una cotización, escríbenos por ${whatsApp}.`;
+  }
+  if (/\b(?:whatsapp|telefono|phone|contacto|contact)\b/.test(normalized)) {
+    return english ? `You can reach us on ${whatsApp}.` : `Puedes escribirnos por ${whatsApp}.`;
+  }
+  const mentionsDelta = /\b(?:delta|repuestos?|truck parts)\b/.test(normalized);
+  if (/\b(?:horario\w*|abren|cierran|hours|open|close)\b/.test(normalized)) {
+    if (mentionsDelta) {
+      return english ? `Please check the hours for your Delta location on ${whatsApp}.`
+        : `Consulta el horario de tu sede de Delta por ${whatsApp}.`;
+    }
+    return english ? 'Tires Depot’s regular hours are Monday–Friday, 9 am–5 pm, and Saturday, 9 am–1 pm.'
+      : `El horario habitual de Tires Depot es ${BIZ.hours}.`;
+  }
+  if (/\b(?:direccion|ubicacion|donde|sedes?|address|location|where)\b/.test(normalized)) {
+    if (mentionsDelta) {
+      return english ? 'Delta Truck Parts has stores in Medley and Tampa.'
+        : 'Delta Truck Parts tiene tiendas en Medley y Tampa.';
+    }
+    return english ? `Tires Depot is at ${BIZ.address}.` : `Tires Depot está en ${BIZ.address}.`;
+  }
+  return english ? 'Hi! Tires Depot sells commercial tires, and Delta Truck Parts sells truck parts. What general information can I help you with?'
+    : '¡Hola! Tires Depot vende llantas para camión y Delta Truck Parts vende repuestos. ¿Qué información necesitas?';
+}
+
 async function handleMessage(userId, incomingText, platform) {
-  const session  = getSession(userId);
   const text     = incomingText.trim();
+  if (platform === 'instagram' || platform === 'page') return socialReply(text);
+
+  const session  = getSession(userId);
   const isWA     = platform === 'whatsapp';
   session.sharedBrands = isWA;
   if (typeof session.hasIntroduced !== 'boolean') {
@@ -1731,8 +1770,19 @@ async function handleMessage(userId, incomingText, platform) {
     };
     session.awaitingInvoiceData = false;
     session.invoiceField = null;
-    console.log(`[ORDER CONFIRMED] name=${session.invoiceData.name} order=${orderLines} total=${orderTotal} modalidad=${orderModal}`);
+    if (!SHEETS_ORDER_LOGGING_ENABLED) {
+      session.orderCompleted = true;
+      session.conversationEnded = true;
+      const reply = english
+        ? 'Thanks. Your order details are here in WhatsApp for our team to review.'
+        : 'Gracias. Los datos de tu pedido quedaron en este chat para que nuestro equipo los revise.';
+      session.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
+      if (session.history.length > 6) session.history = session.history.slice(-6);
+      console.log('[ORDER MANUAL REVIEW]');
+      return reply;
+    }
 
+    console.log(`[ORDER CONFIRMED] name=${session.invoiceData.name} order=${orderLines} total=${orderTotal} modalidad=${orderModal}`);
     session.awaitingPromoAnswer = true;
     const reply = english
       ? 'Would you like to join our email list to receive information about promotions?'
