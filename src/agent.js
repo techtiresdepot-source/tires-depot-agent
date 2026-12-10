@@ -5,7 +5,7 @@ const fs        = require('fs');
 const { google } = require('googleapis');
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-const BOT_VERSION = '2026-07-09-ai-radial-position-guard-v41';
+const BOT_VERSION = '2026-12-10-cart-quantity-selection-fix';
 console.log(`[BOT VERSION] ${BOT_VERSION}`);
 
 // ── Business rules ──────────────────────────────────────────────────────────
@@ -358,55 +358,62 @@ function buildCommercialSize(width, rimRaw) {
 }
 
 function extractTireSize(text) {
+  return findTireSize(text)?.size || null;
+}
+
+function findTireSize(text) {
   const t = String(text || '');
 
   const commercialWithR = t.match(/\b(1[0-3])\s*R\s*[.]?\s*(2[0-9](?:\s*[.]?\s*[05])?)\b/i);
   if (commercialWithR) {
     const built = buildCommercialSize(commercialWithR[1], commercialWithR[2]);
-    if (built) return built;
+    if (built) return { size: built, match: commercialWithR };
   }
 
   const commercialWithSeparator = t.match(/\b(1[0-3])\s*[-\/.]\s*(2[0-9](?:\s*[.]?\s*[05])?)\b/i);
   if (commercialWithSeparator) {
     const built = buildCommercialSize(commercialWithSeparator[1], commercialWithSeparator[2]);
-    if (built) return built;
+    if (built) return { size: built, match: commercialWithSeparator };
   }
 
   const compactCommercial = t.match(/\b(1[0-3])\s*[-\/]?\s*(?:R\s*)?(2[0-9])\s*[.]?\s*([05])\b/i);
-  if (compactCommercial) return `${compactCommercial[1]}R${compactCommercial[2]}.${compactCommercial[3]}`.toUpperCase();
+  if (compactCommercial) {
+    return { size: `${compactCommercial[1]}R${compactCommercial[2]}.${compactCommercial[3]}`, match: compactCommercial };
+  }
 
   const separatedMetric = t.match(/\b(\d{3})\s*[\/\-.\s]\s*(\d{2})\s*(?:[\/\-.\s]*R\s*[.]?\s*|[\/\-.\s]+)(\d{2}(?:\s*[.]?\s*[05])?)\b/i);
   if (separatedMetric) {
     const built = buildMetricSize(separatedMetric[1], separatedMetric[2], separatedMetric[3]);
-    if (built) return built;
+    if (built) return { size: built, match: separatedMetric };
   }
 
   const compactMetricWithR = t.match(/\b(\d{3})(\d{2})\s*R\s*[.]?\s*(\d{2,3})\b/i);
   if (compactMetricWithR) {
     const built = buildMetricSize(compactMetricWithR[1], compactMetricWithR[2], compactMetricWithR[3]);
-    if (built) return built;
+    if (built) return { size: built, match: compactMetricWithR };
   }
 
   const compactMetricPrefix = t.match(/\b(\d{3})(\d{2})\s+(?:(?:R\s*[.]?\s*)?)(\d{2,3})\b/i);
   if (compactMetricPrefix) {
     const built = buildMetricSize(compactMetricPrefix[1], compactMetricPrefix[2], compactMetricPrefix[3]);
-    if (built) return built;
+    if (built) return { size: built, match: compactMetricPrefix };
   }
 
   const compactMetric = t.match(/\b(\d{3})(\d{2})(\d{2,3})\b/);
   if (compactMetric) {
     const built = buildMetricSize(compactMetric[1], compactMetric[2], compactMetric[3]);
-    if (built) return built;
+    if (built) return { size: built, match: compactMetric };
   }
 
   const explicit = t.match(/\b(\d{2,3}\s*\/\s*\d{2,3}\s*R\s*\d{2}(?:\.\d)?|\d{2,3}\s*\/\s*\d{2,3}\s*\/\s*R\s*\d{2}(?:\.\d)?|\d{2,3}\s*\/\s*\d{2,3}\s*\/\s*\d{2}(?:\.\d)?|11\s*R\s*\d{2}(?:\.\d)?|\d{2}\s*R\s*\d{2}(?:\.\d)?)\b/i);
   if (!explicit) return null;
-  return explicit[1]
+  const size = explicit[1]
     .replace(/\s+/g, '')
     .replace(/\s*\/\s*/g, '/')
     .replace(/(\d{2,3}\/\d{2,3})\/R/i, '$1R')
     .replace(/(\d{2,3}\/\d{2,3})\/(\d{2}(?:\.\d)?)/i, '$1R$2')
     .toUpperCase();
+  return { size, match: explicit };
 }
 
 function isRimOnlySize(text) {
@@ -493,7 +500,11 @@ function inventoryQuantityQuestion(text='', session=null) {
 }
 
 function inventoryFollowupQuestion(optionCount, text='', session=null) {
-  return optionCount === 1 ? inventoryQuantityQuestion(text, session) : inventorySelectionQuestion(text, session);
+  if (optionCount === 1) {
+    if (session?.awaitingQuantity) return inventoryQuantityQuestion(text, session);
+    return isEnglishMessage(text, session) ? 'Would you like option 1?' : '¿Quieres la opción 1?';
+  }
+  return inventorySelectionQuestion(text, session);
 }
 
 function buildExactInventoryReplyFromSearches(session, text='') {
@@ -642,27 +653,46 @@ function getRequestedQty(session, posKey, searchKey=null) {
     || 1;
 }
 
+const QUANTITY_WORDS = [
+  'un|uno|una|one', 'dos|two', 'tres|three', 'cuatro|four', 'cinco|five',
+  'seis|six', 'siete|seven', 'ocho|eight', 'nueve|nine', 'diez|ten',
+  'once|eleven', 'doce|twelve', 'trece|thirteen', 'catorce|fourteen',
+  'quince|fifteen', 'dieciséis|dieciseis|sixteen', 'diecisiete|seventeen',
+  'dieciocho|eighteen', 'diecinueve|nineteen', 'veinte|twenty',
+  'veintiún|veintiuno|veintiuna|twenty[ -]one', 'veintidós|veintidos|twenty[ -]two',
+  'veintitrés|veintitres|twenty[ -]three', 'veinticuatro|twenty[ -]four',
+];
+const QUANTITY_PATTERN = `(?<![\\w./-])(${[...QUANTITY_WORDS].reverse().join('|')}|[1-9][0-9]?)\\b(?![./-]\\d)`;
+const TIRE_UNITS = 'llantas?|tires?|ruedas?|unidades?|pcs?|gomas?';
+const POSITION_PATTERN = Object.values(POSITION_KEYWORDS).flat()
+  .sort((a, b) => b.length - a.length)
+  .map(keyword => `${keyword}(?:es|s)?`)
+  .join('|');
+const POSITION_QUANTITY = new RegExp(
+  `${QUANTITY_PATTERN}[\\s,]*(?:(?:${TIRE_UNITS})\\b[\\s,]*)?(?:(?:de|para|for)\\s+)?(${POSITION_PATTERN})\\b`,
+  'gi'
+);
+const GENERAL_QUANTITY = new RegExp(`${QUANTITY_PATTERN}[\\s,]*(?:${TIRE_UNITS})\\b`, 'i');
+
+function parseRequestedQuantity(value) {
+  if (/^\d+$/.test(value)) return validRequestedQty(value);
+  const index = QUANTITY_WORDS.findIndex(words => new RegExp(`^(?:${words})$`, 'i').test(value));
+  return index < 0 ? null : index + 1;
+}
+
 function extractPositionQuantities(text) {
-  const matches = [...text.matchAll(/(\d+)\s*(?:[a-zA-ZáéíóúÁÉÍÓÚñÑ\s]{0,25}?)(?:de\s+|para\s+)?(direccion|dirección|delantera|adelante|delantero|frontal|steer|traction|traccion|tracción|trasera|atrás|atras|trailer|remolque)/gi)];
-  return matches
-    .map(m => {
-      const qty = validRequestedQty(m[1]);
-      const posText = m[2].toLowerCase();
-      const posKey = Object.entries(POSITION_KEYWORDS)
-        .find(([, kws]) => kws.some(kw => posText.includes(kw)))?.[0];
-      return qty && posKey ? { qty, posKey } : null;
-    })
-    .filter(Boolean);
+  return [...text.matchAll(POSITION_QUANTITY)]
+    .map(([, value, position]) => ({ qty: parseRequestedQuantity(value), posKey: normalizePosition(position) }))
+    .filter(({ qty, posKey }) => qty && posKey);
 }
 
 function extractGeneralQuantity(text) {
-  const m = text.match(/\b([1-9][0-9]?)\s*(llantas?|tires?|ruedas?|unidades?|pcs?|gomas?)\b/i);
-  return m ? validRequestedQty(m[1]) : null;
+  const match = text.match(GENERAL_QUANTITY);
+  return match ? parseRequestedQuantity(match[1]) : null;
 }
 
 function extractBareQuantity(text) {
-  const m = text.match(/^\s*([1-9][0-9]?)\s*$/);
-  return m ? validRequestedQty(m[1]) : null;
+  return parseRequestedQuantity(text.trim());
 }
 
 function normalizeProductText(value='') {
@@ -710,7 +740,7 @@ function getSelectionPositionKey(session) {
 function getNextUnselectedSearch(session) {
   const seenPositions = new Set();
   for (const search of session.searches || []) {
-    if (!search?.tires?.length) continue;
+    if (!search?.tires?.length || !session.current.searchKeys?.includes(search.key)) continue;
     if (!search.position && (session.searches || []).some(other =>
       other !== search && other.position && other.size === search.size
     )) continue;
@@ -819,6 +849,10 @@ function cartSummary(session, text='') {
   const lines = (session.cartLines || []).filter(line => line.tire && line.qty);
   if (!lines.length) return english ? 'Your cart is empty.' : 'Tu carrito está vacío.';
   const title = english ? '*YOUR ORDER*' : '*TU PEDIDO*';
+  const subtotal = lines.reduce((sum, line) => sum + line.qty * line.tire.price, 0);
+  const subtotalUSD = new Intl.NumberFormat('en-US', {
+    style: 'currency', currency: 'USD', minimumFractionDigits: 0, maximumFractionDigits: 2,
+  }).format(subtotal);
   return [
     title,
     ...lines.map((line, index) => {
@@ -826,6 +860,7 @@ function cartSummary(session, text='') {
       const unit = english ? 'tire' : 'llanta';
       return `${index + 1}. ${line.qty}x ${line.tire.name || `${line.tire.brand} ${line.size}`}${position} | $${line.tire.price}/${unit}`;
     }),
+    `${english ? 'Subtotal before tax' : 'Subtotal antes de impuestos'}: ${subtotalUSD}`,
   ].join('\n');
 }
 
@@ -1093,6 +1128,7 @@ function saveCurrentSearch(session) {
   };
   if (existing >= 0) session.searches[existing] = entry;
   else session.searches.push(entry);
+  session.current.searchKeys.push(entry.key);
   session.lastShownSearchKey = entry.key;
   return entry;
 }
@@ -1667,7 +1703,13 @@ async function handleMessage(userId, incomingText, platform) {
   if (session.modalidad) console.log(`[MODALIDAD] ${session.modalidad} | "${text.substring(0,50)}"`);
 
   // ── Detect tire search params ─────────────────────────────────────────────
-  const newSize = extractTireSize(text);
+  const sizeDetails = findTireSize(text);
+  const newSize = sizeDetails?.size;
+  let quantityText = text;
+  if (sizeDetails) {
+    const { index, 0: matchedSize } = sizeDetails.match;
+    quantityText = text.slice(0, index) + ' ' + text.slice(index + matchedSize.length);
+  }
   const sizeMatch = newSize ? [newSize] : null;
   let explicitPos = normalizePosition(text);
   if (!explicitPos && session.awaitingRadialPosition) {
@@ -1731,6 +1773,9 @@ async function handleMessage(userId, incomingText, platform) {
     session.awaitingOrderConfirmation = false;
     if (session.current.size && newSize !== session.current.size) {
       session.current.origin = null;
+      session.requestedQtyByPosition = {};
+      session.awaitingQuantity = false;
+      session.pendingCartLineKey = null;
     }
     session.current.size = newSize;
     if (!explicitPos && !session.awaitingSizeForPosition) {
@@ -1743,7 +1788,7 @@ async function handleMessage(userId, incomingText, platform) {
 
   // Detect requested quantities. Bare numbers are intentionally ignored here:
   // in this flow they are option indexes unless paired with tire units/position.
-  const qtyPosMatches = extractPositionQuantities(text);
+  const qtyPosMatches = extractPositionQuantities(quantityText);
   const namedQtyMatch = text.match(/^\s*(?:(?:quiero|necesito|dame|llevo|me llevo|voy a llevar)\s+)?([1-9][0-9]?)\s+(.+?)\s*$/i);
   const tiresForNamedQty = session.current.tires?.length
     ? session.current.tires
@@ -1756,8 +1801,9 @@ async function handleMessage(userId, incomingText, platform) {
       })
     : null;
   const quantityWithNamedSelection = namedQtyTire ? validRequestedQty(namedQtyMatch[1]) : null;
-  const generalQty = extractGeneralQuantity(text) || quantityWithNamedSelection;
+  const generalQty = extractGeneralQuantity(quantityText) || quantityWithNamedSelection;
   let inputConsumedAsQuantity = false;
+  let selectedByQuantityReply = null;
   if (qtyPosMatches.length > 0) {
     qtyPosMatches.forEach(({ posKey, qty }) => setRequestedQty(session, posKey, qty));
     session.awaitingQuantity = false;
@@ -1766,17 +1812,20 @@ async function handleMessage(userId, incomingText, platform) {
   } else if (generalQty) {
     const qtyPositionKey = quantityWithNamedSelection
       ? getSelectionPositionKey(session)
-      : (session.current.position || DEFAULT_POSITION_KEY);
+      : (explicitPos || session.current.position || DEFAULT_POSITION_KEY);
     setRequestedQty(session, qtyPositionKey, generalQty, quantityWithNamedSelection ? session.lastShownSearchKey : null);
     session.awaitingQuantity = false;
     inputConsumedAsQuantity = true;
     console.log('[QTY DEFAULT]', JSON.stringify(session.requestedQtyByPosition));
-  } else if (session.awaitingQuantity) {
+  } else if (session.awaitingQuantity && !newSize && !explicitPos) {
     const bareQty = extractBareQuantity(text);
     if (bareQty) {
       setRequestedQty(session, getSelectionPositionKey(session), bareQty, session.lastShownSearchKey);
       const pendingLine = session.cartLines?.find(line => line.key === session.pendingCartLineKey);
       if (pendingLine) pendingLine.qty = bareQty;
+      else if (session.current.tires.length === 1) {
+        selectedByQuantityReply = { tire: session.current.tires[0], idx: 0, kind: 'quantity' };
+      }
       session.pendingCartLineKey = null;
       session.awaitingQuantity = false;
       inputConsumedAsQuantity = true;
@@ -1852,6 +1901,10 @@ async function handleMessage(userId, incomingText, platform) {
     );
 
   if (session.current.size && session.current.size.length > 3 && hasNewSearchTrigger && !isPositionDeclineMessage) {
+    session.current.searchKeys = [];
+    session.lastShownSearchKey = null;
+    session.awaitingQuantity = false;
+    session.current.shownPositions = [];
     try {
       await fetchAllInventory();
       if (!session.current.searchCount) session.current.searchCount = 0;
@@ -1918,7 +1971,7 @@ async function handleMessage(userId, incomingText, platform) {
           session.lastShownPositions = [...session.current.shownPositions]; // persist
         }
           // Save each pending position separately
-          saveCurrentSearch(session);
+          if (nextTires.length > 0) saveCurrentSearch(session);
         }
 
         if (!session.current.pendingPositions || session.current.pendingPositions.length === 0) {
@@ -1928,6 +1981,7 @@ async function handleMessage(userId, incomingText, platform) {
         }
 
         // Lead logged only when order is confirmed with full customer data
+        if (shownOptionCount > 1) session.awaitingQuantity = false;
         deterministicReply = `${inventoryReplyParts.join('\n\n')}\n\n${inventoryFollowupQuestion(shownOptionCount, text, session)}`;
 
       } else if (brandForSearch) {
@@ -1944,6 +1998,7 @@ async function handleMessage(userId, incomingText, platform) {
           inventoryContext = `\n\n[INVENTORY DATA: ${altNote} Opciones en ${session.current.size}${session.current.position?' pos:'+session.current.position:''} (${tiresNoBrand.length}):\n${list}]`;
           inventoryReplyParts.push(list);
           shownOptionCount += tiresNoBrand.length;
+          saveCurrentSearch(session);
           const qtyKey = session.current.position || DEFAULT_POSITION_KEY;
           if (!session.requestedQtyByPosition[qtyKey] && !session.requestedQtyByPosition[DEFAULT_POSITION_KEY]) {
             session.awaitingQuantity = true;
@@ -1974,6 +2029,7 @@ async function handleMessage(userId, incomingText, platform) {
             shownOptionCount += nextTires.length;
             session.current.tires = nextTires;
           }
+          if (nextTires.length > 0) saveCurrentSearch(session);
           if (session.current.position) session.current.shownPositions.push(session.current.position);
         }
 
@@ -1983,6 +2039,7 @@ async function handleMessage(userId, incomingText, platform) {
         session.current.brand    = null;
         session.current.brandOnlyForCurrent = false;
         if (inventoryReplyParts.length > 0) {
+          if (shownOptionCount > 1) session.awaitingQuantity = false;
           deterministicReply = `${inventoryReplyParts.join('\n\n')}\n\n${inventoryFollowupQuestion(shownOptionCount, text, session)}`;
         }
 
@@ -2008,40 +2065,35 @@ async function handleMessage(userId, incomingText, platform) {
   }
 
   // ── Tire selection — runs unconditionally before quote generation ──────────
-  const _availForSelection = session.current.tires.length > 0
-    ? session.current.tires
-    : (getLastSearch(session)?.tires || []);
-  const selectedOption = inputConsumedAsQuantity && !quantityWithNamedSelection
-    ? null
-    : findSelection(text, _availForSelection);
-  if (selectedOption) {
-    const posKey = getSelectionPositionKey(session);
-    const selectionSearch = session.searches.find(search => search.key === session.lastShownSearchKey)
-      || getLastSearch(session);
+  const selectionSearch = session.searches.find(search => search.key === session.lastShownSearchKey);
+  const selectedOption = selectedByQuantityReply
+    || (inputConsumedAsQuantity && !quantityWithNamedSelection
+      ? null
+      : findSelection(text, selectionSearch?.tires));
+  if (selectedOption && selectionSearch) {
+    const posKey = selectionSearch.position || DEFAULT_POSITION_KEY;
+    const explicitQty = session.requestedQtyBySearch[selectionSearch.key]
+      || session.requestedQtyByPosition[posKey]
+      || session.requestedQtyByPosition[DEFAULT_POSITION_KEY]
+      || null;
     session.awaitingOrderConfirmation = false;
     session.selectedTires[posKey] = selectedOption.tire;
-    if (selectionSearch) {
-      session.selectedTiresBySearch[selectionSearch.key] = selectedOption.tire;
-      const explicitQty = session.requestedQtyBySearch[selectionSearch.key]
-        || session.requestedQtyByPosition[posKey]
-        || session.requestedQtyByPosition[DEFAULT_POSITION_KEY]
-        || null;
-      const lineKey = `${selectionSearch.key}|${selectedOption.tire.id || selectedOption.tire.name}`;
-      const existingLine = session.cartLines.find(line => line.key === lineKey);
-      if (existingLine) {
-        if (explicitQty) existingLine.qty = explicitQty;
-      } else {
-        session.cartLines.push({
-          key: lineKey,
-          searchKey: selectionSearch.key,
-          size: selectionSearch.size,
-          position: selectionSearch.position,
-          tire: selectedOption.tire,
-          qty: explicitQty,
-        });
-      }
-      session.pendingCartLineKey = explicitQty ? null : lineKey;
+    session.selectedTiresBySearch[selectionSearch.key] = selectedOption.tire;
+    const lineKey = `${selectionSearch.key}|${selectedOption.tire.id || selectedOption.tire.name}`;
+    const existingLine = session.cartLines.find(line => line.key === lineKey);
+    if (existingLine) {
+      if (explicitQty) existingLine.qty = explicitQty;
+    } else {
+      session.cartLines.push({
+        key: lineKey,
+        searchKey: selectionSearch.key,
+        size: selectionSearch.size,
+        position: selectionSearch.position,
+        tire: selectedOption.tire,
+        qty: explicitQty,
+      });
     }
+    session.pendingCartLineKey = explicitQty ? null : lineKey;
     console.log(`[SELECTION] posKey=${posKey} tire=${selectedOption.tire.brand} idx=${selectedOption.idx} kind=${selectedOption.kind}`);
 
     let pendingSearch = getNextUnselectedSearch(session);
