@@ -3,9 +3,10 @@
 const Anthropic = require('@anthropic-ai/sdk');
 const fs        = require('fs');
 const { google } = require('googleapis');
+const { findDeltaParts, routeCatalog, deltaReply } = require('./delta-inventory');
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-const BOT_VERSION = '2026-12-10-cart-quantity-selection-fix';
+const BOT_VERSION = '2026-12-10-shared-greeting-delta-sku';
 console.log(`[BOT VERSION] ${BOT_VERSION}`);
 
 // ── Business rules ──────────────────────────────────────────────────────────
@@ -797,7 +798,8 @@ function isEnglishMessage(text, session=null) {
   if (spanishSignals.test(text)) return false;
   // Position words like "steer", "traction", "trailer", "front", "rear" and "drive"
   // are common technical terms in Spanish chats; they should not flip the language.
-  return /\b(how much|how much down|down payment|i need|i'm looking|im looking|looking for|can i|get more info|do you have|price for|quote for|tire price|tires price|need tires?|need financing|send application|thank you)\b/i.test(text);
+  return /^(?:hi|hello|hey)[!.?\s]*$/i.test(text)
+    || /\b(how much|how much down|down payment|i need|i'm looking|im looking|looking for|can i|get more info|do you have|price for|quote for|tire price|tires price|need tires?|need financing|send application|thank you)\b/i.test(text);
 }
 
 function initialLanguageFromText(text='') {
@@ -1087,23 +1089,31 @@ function isGenericInfoRequest(text) {
     && !asksOutOfDeliveryZone(text);
 }
 
+function assistantIntroduction(text, session) {
+  const bothBrands = session?.sharedBrands;
+  const brands = bothBrands ? 'Tires Depot y Delta Truck Parts' : 'Tires Depot';
+  const englishBrands = bothBrands ? 'Tires Depot and Delta Truck Parts' : 'Tires Depot';
+  return isEnglishMessage(text, session)
+    ? `Hi! I'm the ${englishBrands} virtual assistant.`
+    : `¡Hola! Soy el asistente virtual de ${brands}.`;
+}
+
 function initialGreetingReply(text='', session=null) {
-  if (isEnglishMessage(text, session)) return "Hi! I'm the Tires Depot virtual assistant. How can I help you?";
-  return '¡Hola! Soy el asistente virtual de Tires Depot. ¿Cómo puedo ayudarte?';
+  const english = isEnglishMessage(text, session);
+  const question = session?.sharedBrands
+    ? (english ? 'Are you looking for tires or truck parts?' : '¿Buscas llantas o repuestos para camión?')
+    : (english ? 'How can I help you?' : '¿Cómo puedo ayudarte?');
+  return `${assistantIntroduction(text, session)} ${question}`;
 }
 
 function withInitialAssistantIntro(reply, text='', isFirstInteraction=false, session=null) {
-  if (!isFirstInteraction) {
-    return String(reply || '')
-      .replace(/^\s*(?:¡?\s*hola|buen(?:os|as)\s+(?:d[ií]as|tardes|noches)|hi|hello)[!,.:\s-]*/i, '')
-      .replace(/^\s*(?:soy\s+el\s+asistente\s+virtual\s+de\s+Tires\s+Depot|i(?:'m| am)\s+the\s+Tires\s+Depot\s+virtual\s+assistant)[.!,:;\s-]*/i, '')
-      .trim();
-  }
-  if (/asistente virtual|virtual assistant/i.test(reply)) return reply;
-  const intro = isEnglishMessage(text, session)
-    ? "Hi! I'm the Tires Depot virtual assistant."
-    : '¡Hola! Soy el asistente virtual de Tires Depot.';
-  return `${intro}\n\n${reply}`;
+  const body = String(reply || '')
+    .replace(/^\s*(?:¡?\s*hola|buen(?:os|as)\s+(?:d[ií]as|tardes|noches)|hi|hello)[!,.:\s-]*/i, '')
+    .replace(/^\s*(?:soy\s+el\s+asistente\s+virtual\s+de\s+Tires\s+Depot(?:\s+y\s+Delta\s+Truck\s+Parts)?|i(?:'m| am)\s+the\s+Tires\s+Depot(?:\s+and\s+Delta\s+Truck\s+Parts)?\s+virtual\s+assistant)[.!,:;\s-]*/i, '')
+    .trim();
+  if (!isFirstInteraction) return body;
+  const intro = assistantIntroduction(text, session);
+  return body ? `${intro}\n\n${body}` : intro;
 }
 
 // ── Search session helpers ───────────────────────────────────────────────────
@@ -1307,16 +1317,92 @@ Tags de contexto:
 [QUOTE: ...] → preséntalo como cotización final`;
 
 // ── Main handler ──────────────────────────────────────────────────────────────
+function handleDeltaInquiry(text, session) {
+  const brand = /\bdelta(?:\s+truck\s+parts)?\b/i.test(text) ? 'delta'
+    : /\btires\s+depot\b/i.test(text) ? 'tires'
+      : null;
+  const tireSize = extractTireSize(text);
+  const inDelta = session.catalog === 'delta';
+  if (brand !== 'delta' && !inDelta && !/\d/.test(text)) return null;
+
+  const english = session.language === 'en';
+  if (inDelta && /^[¿¡]?(?:right|ok(?:ay)?|correct|thanks|thank you|s[ií]|correcto|gracias)[!.?\s]*$/i.test(text)) {
+    return english ? 'Got it.' : 'Entendido.';
+  }
+  const unavailable = english
+    ? 'Delta’s inventory is not available here right now. I’ll need to verify current stock and pricing.'
+    : 'Por ahora necesito verificar la disponibilidad y el precio actuales con Delta Truck Parts.';
+  if (!process.env.DELTA_INVENTORY_PATH) {
+    if (brand === 'tires' || tireSize) {
+      if (inDelta) session.catalog = 'tires';
+      return null;
+    }
+    if (brand !== 'delta' && !inDelta) return null;
+    session.catalog = 'delta';
+    return unavailable;
+  }
+
+  let snapshot;
+  try {
+    snapshot = JSON.parse(fs.readFileSync(process.env.DELTA_INVENTORY_PATH, 'utf8'));
+    if (!Array.isArray(snapshot.items)) throw new Error('Missing items array');
+  } catch (error) {
+    console.error('[DELTA INVENTORY] Catalog unavailable:', error.code || error.name);
+    return brand === 'delta' || inDelta ? unavailable : null;
+  }
+
+  let deltaMatch = findDeltaParts(snapshot, text);
+  const asksAboutSelectedPart = /^[¿¡]?(?:y\s+)?(?:cu[aá]nto cuesta|qu[eé] precio tiene|precio|hay stock|lo tienen|est[aá] disponible|let me know the price|what(?:'s| is) the price|how much(?: is it)?)[?.!\s]*$/i.test(text);
+  if (inDelta && !tireSize && asksAboutSelectedPart && session.deltaSku) {
+    deltaMatch = findDeltaParts(snapshot, session.deltaSku);
+  }
+  const catalog = routeCatalog({
+    brand: brand || (inDelta && !tireSize ? 'delta' : null),
+    tireSize,
+    deltaMatch,
+  });
+  if (catalog === 'tires') {
+    if (inDelta) session.catalog = 'tires';
+    return null;
+  }
+  if (catalog === 'clarify') {
+    return brand || inDelta || deltaMatch.kind === 'sku'
+      ? (english ? 'Are you looking for Tires Depot tires or a Delta Truck Parts item?'
+        : '¿Buscas llantas de Tires Depot o un repuesto de Delta Truck Parts?')
+      : null;
+  }
+
+  session.catalog = 'delta';
+  session.deltaSku = deltaMatch.kind === 'sku' && deltaMatch.items.length === 1
+    ? deltaMatch.items[0].sku : null;
+  const asOfToday = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format();
+  return deltaReply(snapshot, deltaMatch, {
+    asOfToday,
+    english,
+    maxAgeDays: process.env.DELTA_INVENTORY_MAX_AGE_DAYS
+      ? Number(process.env.DELTA_INVENTORY_MAX_AGE_DAYS) : NaN,
+    currency: process.env.DELTA_INVENTORY_CURRENCY,
+  });
+}
+
 async function handleMessage(userId, incomingText, platform) {
   const session  = getSession(userId);
   const text     = incomingText.trim();
   const isWA     = platform === 'whatsapp';
+  session.sharedBrands = isWA;
   if (typeof session.hasIntroduced !== 'boolean') {
     session.hasIntroduced = session.history.length > 0;
   }
   const isFirstInteraction = !session.hasIntroduced;
   session.hasIntroduced = true;
-  if (!session.language) session.language = initialLanguageFromText(text);
+  if (!session.language || isEnglishMessage(text)) session.language = initialLanguageFromText(text);
+
+  const deltaResponse = isWA && handleDeltaInquiry(text, session);
+  if (deltaResponse) {
+    return withInitialAssistantIntro(deltaResponse, text, isFirstInteraction, session);
+  }
 
   // Migrate old session structure if needed
   if (!session.current) {

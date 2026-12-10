@@ -1,0 +1,91 @@
+'use strict';
+
+function normalize(value) {
+  return String(value)
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+const QUERY_WORDS = new Set([
+  'delta', 'truck', 'parts', 'hola', 'buenos', 'dias', 'buenas', 'tienen', 'tienes',
+  'hay', 'busco', 'necesito', 'quiero', 'precio', 'para', 'del', 'por', 'favor',
+  'disponible', 'cuanto', 'cuesta', 'hello', 'looking', 'need', 'price', 'stock',
+  'available', 'have', 'you',
+]);
+
+function findDeltaParts(snapshot, query) {
+  const normalized = normalize(query);
+  const padded = ` ${normalized} `;
+  const exact = snapshot.items.filter(item => {
+    const sku = normalize(item.sku);
+    const compactSku = sku.replace(/ /g, '');
+    return sku.length >= 3 && /\d/.test(sku)
+      && (padded.includes(` ${sku} `) || padded.includes(` ${compactSku} `));
+  });
+  if (exact.length) {
+    const items = exact.filter(item => !exact.some(other => {
+      const sku = normalize(other.sku);
+      const candidate = normalize(item.sku);
+      return sku.length > candidate.length && ` ${sku} `.includes(` ${candidate} `);
+    }));
+    return { kind: 'sku', items };
+  }
+
+  const terms = normalized.split(' ').filter(term => term.length >= 3 && !QUERY_WORDS.has(term));
+  if (!terms.length) return { kind: 'empty', items: [] };
+  const matches = snapshot.items.filter(item => {
+    const words = new Set(normalize(item.description).split(' '));
+    return terms.every(term => words.has(term));
+  });
+  return { kind: 'description', items: matches.slice(0, 5), total: matches.length };
+}
+
+function routeCatalog({ brand, tireSize, deltaMatch }) {
+  if (brand === 'delta' && tireSize) return 'clarify';
+  if (brand === 'tires' && deltaMatch.kind === 'sku') return 'clarify';
+  if (brand === 'delta' || brand === 'tires') return brand;
+  if (tireSize && deltaMatch.kind === 'sku') return 'clarify';
+  if (tireSize) return 'tires';
+  if (deltaMatch.kind === 'sku') return 'delta';
+  return 'clarify';
+}
+
+function deltaReply(snapshot, match, { asOfToday, maxAgeDays, currency, english = false }) {
+  if (match.kind !== 'sku' || match.items.length !== 1) {
+    const options = match.items.map(item => `${item.sku}: ${item.description}`).join('\n');
+    if (english) {
+      return options ? `${options}\n\nCan you confirm the exact part number?`
+        : 'Can you share the part number or more details so I can look it up in Delta’s catalog?';
+    }
+    return options
+      ? `${options}\n\n¿Me confirmas el número de parte exacto?`
+      : '¿Me das el número de parte o más detalles del repuesto para buscarlo en Delta?';
+  }
+  const item = match.items[0];
+  const label = `${item.sku}: ${item.description}`;
+  const age = (Date.parse(asOfToday) - Date.parse(snapshot.asOf)) / 86_400_000;
+  if (!Number.isInteger(maxAgeDays) || maxAgeDays < 0 || !Number.isInteger(age) || age < 0 || age > maxAgeDays) {
+    return english ? `I found ${label}. I’ll need to verify current stock and pricing.`
+      : `Encontré ${label}. Necesito verificar la disponibilidad y el precio actuales.`;
+  }
+  if (!Number.isInteger(item.stock) || item.stock < 0) {
+    return english ? `I found ${label}. I’ll need to verify current stock.`
+      : `Encontré ${label}. Necesito verificar la disponibilidad actual.`;
+  }
+  if (item.stock === 0) {
+    return english ? `Delta’s inventory shows ${label} is out of stock.`
+      : `El inventario de Delta muestra 0 unidades de ${label}.`;
+  }
+  if (!currency || typeof item.price !== 'number' || !Number.isFinite(item.price) || item.price <= 0) {
+    return english ? `Delta’s inventory shows ${item.stock} available for ${label}. I’ll need to confirm the price.`
+      : `El inventario de Delta muestra ${item.stock} disponibles de ${label}. Necesito confirmar el precio.`;
+  }
+  const price = new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(item.price);
+  return english ? `Delta’s inventory shows ${item.stock} available for ${label} at ${price} each.`
+    : `El inventario de Delta muestra ${item.stock} disponibles de ${label}, a ${price} por unidad.`;
+}
+
+module.exports = { findDeltaParts, routeCatalog, deltaReply };
