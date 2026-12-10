@@ -6,7 +6,7 @@ const { google } = require('googleapis');
 const { findDeltaParts, routeCatalog, deltaReply } = require('./delta-inventory');
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-const BOT_VERSION = '2026-12-10-manual-orders-and-social-replies';
+const BOT_VERSION = '2026-12-10-separate-social-brands';
 console.log(`[BOT VERSION] ${BOT_VERSION}`);
 
 // ── Business rules ──────────────────────────────────────────────────────────
@@ -26,12 +26,13 @@ const BIZ = {
   phone: '+1 (786) 518-5105',  // public WhatsApp for social inquiries
   contactChannel: 'WhatsApp chat',
   address: '12301 NW 116th Ave, Suite 106, Medley FL 33178',  // warehouse/office
+  deltaMedleyAddress: '9710 NW 115 Way, Bay #1, Medley, FL 33178',
   serviceAddress: '9710 NW 114 Way Bay#1, Medley FL 33178',      // service center for mounting
   serviceLat: 25.876764,
   serviceLng: -80.355644,
   email: 'info@tires-depot.com',
   url: 'https://tires-depot.com/shop/',
-  hours: 'Lun–Vie 9am–5pm | Sáb 9am–1pm',
+  hours: 'Lunes a viernes de 9 a. m. a 5 p. m.; sábado de 9 a. m. a 1 p. m. Cerrado domingos y festivos.',
 };
 
 const FINANCE_OPTIONS = [
@@ -1328,6 +1329,11 @@ function handleDeltaInquiry(text, session) {
   if (brand !== 'delta' && !inDelta && !/\d/.test(text)) return null;
 
   const english = session.language === 'en';
+  const asksLocation = /\b(?:direccion|ubicacion|donde (?:queda|estan)|address|location|where (?:are|is))\b/.test(normalizeProductText(text));
+  if ((brand === 'delta' || inDelta) && !tireSize) {
+    if (asksLocation) return deltaMedleyLocationReply(english);
+    if (asksBusinessHours(normalizeProductText(text))) return businessHoursReply('Delta Truck Parts', english);
+  }
   if (inDelta && /^[¿¡]?(?:right|ok(?:ay)?|correct|thanks|thank you|s[ií]|correcto|gracias)[!.?\s]*$/i.test(text)) {
     return english ? 'Got it.' : 'Entendido.';
   }
@@ -1390,7 +1396,22 @@ function handleDeltaInquiry(text, session) {
   });
 }
 
-function socialReply(text) {
+function deltaMedleyLocationReply(english) {
+  return english ? `Delta Truck Parts in Medley is at ${BIZ.deltaMedleyAddress}.`
+    : `Delta Truck Parts en Medley está en ${BIZ.deltaMedleyAddress}.`;
+}
+
+function asksBusinessHours(normalized) {
+  return /\b(?:horario\w*|abren|cierran|hours|open|close)\b/.test(normalized);
+}
+
+function businessHoursReply(brand, english) {
+  return english
+    ? `${brand}: Monday–Friday, 9 am–5 pm, and Saturday, 9 am–1 pm. Closed Sundays and holidays.`
+    : `${brand}: ${BIZ.hours}`;
+}
+
+function socialReply(text, brand) {
   const normalized = normalizeProductText(text);
   const english = isEnglishMessage(text)
     || /\b(?:what|where|when|how much|price|pricing|quote|hours|location|address|open|in stock|do you)\b/.test(normalized);
@@ -1405,29 +1426,30 @@ function socialReply(text) {
   if (/\b(?:whatsapp|telefono|phone|contacto|contact)\b/.test(normalized)) {
     return english ? `You can reach us on ${whatsApp}.` : `Puedes escribirnos por ${whatsApp}.`;
   }
-  const mentionsDelta = /\b(?:delta|repuestos?|truck parts)\b/.test(normalized);
-  if (/\b(?:horario\w*|abren|cierran|hours|open|close)\b/.test(normalized)) {
-    if (mentionsDelta) {
-      return english ? `Please check the hours for your Delta location on ${whatsApp}.`
-        : `Consulta el horario de tu sede de Delta por ${whatsApp}.`;
-    }
-    return english ? 'Tires Depot’s regular hours are Monday–Friday, 9 am–5 pm, and Saturday, 9 am–1 pm.'
-      : `El horario habitual de Tires Depot es ${BIZ.hours}.`;
+  const isDelta = brand === 'delta';
+  if (asksBusinessHours(normalized)) {
+    return businessHoursReply(isDelta ? 'Delta Truck Parts' : 'Tires Depot', english);
   }
   if (/\b(?:direccion|ubicacion|donde|sedes?|address|location|where)\b/.test(normalized)) {
-    if (mentionsDelta) {
-      return english ? 'Delta Truck Parts has stores in Medley and Tampa.'
-        : 'Delta Truck Parts tiene tiendas en Medley y Tampa.';
+    if (isDelta) {
+      return deltaMedleyLocationReply(english);
     }
     return english ? `Tires Depot is at ${BIZ.address}.` : `Tires Depot está en ${BIZ.address}.`;
   }
-  return english ? 'Hi! Tires Depot sells commercial tires, and Delta Truck Parts sells truck parts. What general information can I help you with?'
-    : '¡Hola! Tires Depot vende llantas para camión y Delta Truck Parts vende repuestos. ¿Qué información necesitas?';
+  if (isDelta) {
+    return english ? 'Hi! I’m the Delta Truck Parts virtual assistant. We sell parts for trucks. How can I help?'
+      : '¡Hola! Soy el asistente virtual de Delta Truck Parts. Vendemos repuestos para camión. ¿En qué te ayudo?';
+  }
+  return english ? 'Hi! I’m the Tires Depot virtual assistant. We sell commercial truck tires. How can I help?'
+    : '¡Hola! Soy el asistente virtual de Tires Depot. Vendemos llantas para camión. ¿En qué te ayudo?';
 }
 
-async function handleMessage(userId, incomingText, platform) {
+async function handleMessage(userId, incomingText, platform, socialBrand) {
   const text     = incomingText.trim();
-  if (platform === 'instagram' || platform === 'page') return socialReply(text);
+  if (platform === 'instagram' || platform === 'page') {
+    if (socialBrand !== 'tires' && socialBrand !== 'delta') return null;
+    return socialReply(text, socialBrand);
+  }
 
   const session  = getSession(userId);
   const isWA     = platform === 'whatsapp';

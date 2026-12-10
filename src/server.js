@@ -35,16 +35,46 @@ async function sendWhatsApp(to, text) {
   if (!res.ok) console.error('WhatsApp send error:', await res.text());
 }
 
-async function sendInstagramOrFB(recipientId, text) {
+const socialAccounts = [
+  {
+    brand: 'tires',
+    pageId: process.env.META_TIRES_PAGE_ID,
+    instagramId: process.env.META_TIRES_INSTAGRAM_ID,
+    pageToken: process.env.META_TIRES_PAGE_ACCESS_TOKEN,
+  },
+  {
+    brand: 'delta',
+    pageId: process.env.META_DELTA_PAGE_ID,
+    instagramId: process.env.META_DELTA_INSTAGRAM_ID,
+    pageToken: process.env.META_DELTA_PAGE_ACCESS_TOKEN,
+  },
+];
+
+function findSocialAccount(platform, accountId) {
+  if (!accountId) return null;
+  const matches = socialAccounts.filter(account =>
+    (platform === 'instagram' ? account.instagramId : account.pageId) === accountId
+  );
+  if (matches.length !== 1) return null;
+  const [account] = matches;
+  return account.pageId && account.pageToken ? account : null;
+}
+
+async function sendInstagramOrFB(account, recipientId, text) {
   const res = await fetch(
-    `https://graph.facebook.com/v19.0/me/messages?access_token=${process.env.META_ACCESS_TOKEN}`,
+    `https://graph.facebook.com/v23.0/${encodeURIComponent(account.pageId)}/messages`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ recipient: { id: recipientId }, message: { text } }),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${account.pageToken}` },
+      body: JSON.stringify({
+        messaging_type: 'RESPONSE', recipient: { id: recipientId }, message: { text },
+      }),
     }
   );
-  if (!res.ok) console.error('IG/FB send error:', await res.text());
+  if (!res.ok) {
+    const result = await res.json().catch(() => ({}));
+    console.error('[SOCIAL SEND ERROR]', account.brand, res.status, result.error?.code);
+  }
 }
 
 const MEDIA_REPLY = 'Por el momento no puedo interpretar archivos multimedia (imágenes, audios o videos). Por favor escríbeme en texto y con gusto te ayudo 🛞';
@@ -105,21 +135,21 @@ app.post('/webhook', async (req, res) => {
 
       // ── Instagram DM & Facebook Messenger ──────────────────────────────────
       if (platform === 'instagram' || platform === 'page') {
+        const account = findSocialAccount(platform, entry.id);
+        if (!account) {
+          console.warn('[SOCIAL ACCOUNT UNCONFIGURED]', platform, entry.id || 'missing ID');
+          continue;
+        }
         for (const messaging of entry.messaging || []) {
           const msg = messaging.message;
-          if (!msg || msg.is_echo) continue;
+          const sender = messaging.sender?.id;
+          if (!msg || msg.is_echo || msg.is_self || !sender || sender === entry.id) continue;
+          if (messaging.recipient?.id && messaging.recipient.id !== entry.id) continue;
 
-          const userId = messaging.sender.id;
-          const label  = platform === 'instagram' ? 'IG' : 'FB';
-
-          if (msg.text) {
-            console.log(`[${label}] ${userId}: ${msg.text}`);
-            const reply = await handleMessage(userId, msg.text, platform);
-            await sendInstagramOrFB(userId, reply);
-          } else {
-            console.log(`[${label}] ${userId}: [multimedia]`);
-            await sendInstagramOrFB(userId, MEDIA_REPLY);
-          }
+          const reply = msg.text
+            ? await handleMessage(sender, msg.text, platform, account.brand)
+            : MEDIA_REPLY;
+          if (reply) await sendInstagramOrFB(account, sender, reply);
         }
       }
     }
