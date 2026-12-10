@@ -6,7 +6,7 @@ const { google } = require('googleapis');
 const { findDeltaParts, routeCatalog, deltaReply } = require('./delta-inventory');
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-const BOT_VERSION = '2026-12-10-public-social-comments';
+const BOT_VERSION = '2026-12-10-filter-social-inquiries';
 console.log(`[BOT VERSION] ${BOT_VERSION}`);
 
 // ── Business rules ──────────────────────────────────────────────────────────
@@ -1411,13 +1411,16 @@ function businessHoursReply(brand, english) {
     : `${brand}: ${BIZ.hours}`;
 }
 
-function socialReply(text, brand, publicComment = false) {
+function socialReply(text, brand) {
   const normalized = normalizeProductText(text);
+  const needsStaff = /\b(?:reclamos?|quejas?|garantias?|reembols\w*|devoluci\w*|devolver|mi (?:pedido|orden|compra|envio)|pedido (?:ya|anterior|no llego)|hablar con (?:alguien|una persona|un asesor)|complaints?|warrant\w*|refund\w*|returns?|my (?:order|purchase|delivery|shipment)|(?:talk|speak) to (?:someone|a person|an agent))\b/.test(normalized);
+  if (needsStaff) return null;
+
   const english = isEnglishMessage(text)
     || /\b(?:what|where|when|how much|price|pricing|quote|hours|location|address|open|in stock|do you)\b/.test(normalized);
   const number = BIZ.phone.replace(/\D/g, '');
   const whatsApp = `WhatsApp ${BIZ.phone}: https://wa.me/${number}`;
-  const wantsSales = /\b(?:precios?|cuanto (?:cuesta|sale|vale|cobran|por)|cotiz\w*|costo|stock|disponib\w*|existencias?|comprar|pedido|reserv\w*|promoci\w*|ofertas?|financ\w*|price\w*|quote\w*|how much|availability|in stock|order|buy|reserve|deal\w*)\b/.test(normalized)
+  const wantsSales = /\b(?:precios?|cuanto (?:cuesta|sale|vale|cobran|por)|cotiz\w*|costos?|stock|disponib\w*|existencias?|price\w*|pricing|quote\w*|how much|availability)\b/.test(normalized)
     || Boolean(extractTireSize(text));
   if (wantsSales) {
     return english ? `For prices, availability or a quote, please contact us on ${whatsApp}.`
@@ -1427,16 +1430,16 @@ function socialReply(text, brand, publicComment = false) {
     return english ? `You can reach us on ${whatsApp}.` : `Puedes escribirnos por ${whatsApp}.`;
   }
   const isDelta = brand === 'delta';
-  if (asksBusinessHours(normalized)) {
+  if (/\b(?:horarios?|a que hora|cuando (?:abren|cierran)|estan abiertos|hours|(?:when|what time) do you (?:open|close)|are you open)\b/.test(normalized)) {
     return businessHoursReply(isDelta ? 'Delta Truck Parts' : 'Tires Depot', english);
   }
-  if (/\b(?:direccion|ubicacion|donde|sedes?|address|location|where)\b/.test(normalized)) {
+  if (/\b(?:direccion|ubicacion|sedes?|donde (?:estan|queda|quedan|se ubican|los encuentro)|address|locations?|where (?:are you|is (?:your (?:store|shop)|tires depot|delta truck parts)))\b/.test(normalized)) {
     if (isDelta) {
       return deltaMedleyLocationReply(english);
     }
     return english ? `Tires Depot is at ${BIZ.address}.` : `Tires Depot está en ${BIZ.address}.`;
   }
-  if (publicComment && !/\b(?:que venden|que ofrecen|what do you sell|what do you offer)\b/.test(normalized)) {
+  if (!/\b(?:que (?:(?:tipo de )?(?:llantas|gomas|neumaticos|partes|repuestos|productos) )?(?:venden|ofrecen|manejan)|what (?:(?:kind of )?(?:tires|tyres|truck parts|parts|products) )?do you (?:sell|offer|carry))\b/.test(normalized)) {
     return null;
   }
   if (isDelta) {
