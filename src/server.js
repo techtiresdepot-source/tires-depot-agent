@@ -9,6 +9,8 @@ const { handleMessage, socialReply, getLeadsCSV } = require('./agent');
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
+const WHATSAPP_MANUAL_PAUSE_MINUTES = 10;
+const manualReplyExpiry = new Map();
 
 app.use(express.json({
   verify: (req, _res, buf) => { req.rawBody = buf; }
@@ -25,7 +27,35 @@ function verifyMetaSignature(req) {
   return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
 }
 
+function recordManualWhatsAppReplies(entries) {
+  const now = Date.now();
+  for (const entry of entries) {
+    for (const { field, value } of entry.changes || []) {
+      if (field !== 'smb_message_echoes' || !value?.metadata?.phone_number_id
+        || value.metadata.phone_number_id !== process.env.WHATSAPP_PHONE_ID) continue;
+
+      for (const echo of value.message_echoes || []) {
+        const recipient = echo.to || echo.to_user_id;
+        const sentAt = Number(echo.timestamp) * 1000;
+        const expiresAt = Math.min(sentAt, now) + WHATSAPP_MANUAL_PAUSE_MINUTES * 60_000;
+        if (!recipient || !Number.isFinite(sentAt) || expiresAt <= now
+          || expiresAt <= (manualReplyExpiry.get(recipient) ?? 0)) continue;
+
+        manualReplyExpiry.set(recipient, expiresAt);
+        setTimeout(() => {
+          if (manualReplyExpiry.get(recipient) === expiresAt) manualReplyExpiry.delete(recipient);
+        }, expiresAt - now).unref();
+      }
+    }
+  }
+}
+
+function isWhatsAppPaused(recipient) {
+  return (manualReplyExpiry.get(recipient) ?? 0) > Date.now();
+}
+
 async function sendWhatsApp(to, text) {
+  if (isWhatsAppPaused(to)) return;
   const res = await fetch(
     `https://graph.facebook.com/v19.0/${process.env.WHATSAPP_PHONE_ID}/messages`,
     {
@@ -174,16 +204,21 @@ app.post('/webhook', async (req, res) => {
   const platform = body.object;
 
   try {
-    for (const entry of body.entry || []) {
+    const entries = body.entry || [];
+    if (platform === 'whatsapp_business_account') recordManualWhatsAppReplies(entries);
+    for (const entry of entries) {
 
       // ── WhatsApp ────────────────────────────────────────────────────────────
       if (platform === 'whatsapp_business_account') {
         for (const change of entry.changes || []) {
+          const phoneId = change.value?.metadata?.phone_number_id;
+          if (phoneId && phoneId !== process.env.WHATSAPP_PHONE_ID) continue;
           const messages = change.value?.messages;
           if (!messages) continue;
 
           for (const msg of messages) {
             const userId = msg.from;
+            if (!userId || isWhatsAppPaused(userId)) continue;
 
             if (msg.type === 'text') {
               const text = msg.text.body;
@@ -229,6 +264,7 @@ app.post('/webhook', async (req, res) => {
 
 // ── Send service center location + photo when client chooses mount ───────────
 async function sendServiceCenterInfo(to) {
+  if (isWhatsAppPaused(to)) return;
   const token = process.env.META_ACCESS_TOKEN;
   const phoneId = process.env.WHATSAPP_PHONE_ID;
   const base = `https://graph.facebook.com/v19.0/${phoneId}`;
@@ -250,6 +286,7 @@ async function sendServiceCenterInfo(to) {
   });
 
   // Send photo of service center
+  if (isWhatsAppPaused(to)) return;
   await fetch(`${base}/messages`, {
     method: 'POST', headers,
     body: JSON.stringify({
@@ -275,4 +312,7 @@ app.get('/leads', (req, res) => {
 // ── Health check ──────────────────────────────────────────────────────────────
 app.get('/health', (_req, res) => res.json({ status: 'ok', uptime: process.uptime() }));
 
-app.listen(PORT, () => console.log(`Tires Depot Agent running on port ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`Tires Depot Agent running on port ${PORT}`);
+  console.log(`[WHATSAPP MANUAL PAUSE] ${WHATSAPP_MANUAL_PAUSE_MINUTES} minutes`);
+});
