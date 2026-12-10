@@ -111,7 +111,7 @@ async function replyToPublicComments(platform, account, changes) {
   for (const change of changes || []) {
     const comment = publicCommentEvent(platform, account, change);
     if (!comment || !/^\d+(?:_\d+)?$/.test(comment.id || '') || typeof comment.text !== 'string') continue;
-    const text = socialReply(comment.text, account.brand, true);
+    const text = socialReply(comment.text, account.brand);
     if (!text) continue;
 
     const key = crypto.createHash('sha256').update(`${platform}:${comment.id}`).digest('hex');
@@ -214,12 +214,10 @@ app.post('/webhook', async (req, res) => {
         for (const messaging of entry.messaging || []) {
           const msg = messaging.message;
           const sender = messaging.sender?.id;
-          if (!msg || msg.is_echo || msg.is_self || !sender || sender === entry.id) continue;
+          if (!msg?.text || msg.is_echo || msg.is_self || !sender || sender === entry.id) continue;
           if (messaging.recipient?.id && messaging.recipient.id !== entry.id) continue;
 
-          const reply = msg.text
-            ? await handleMessage(sender, msg.text, platform, account.brand)
-            : MEDIA_REPLY;
+          const reply = await handleMessage(sender, msg.text, platform, account.brand);
           if (reply) await sendInstagramOrFB(account, sender, reply);
         }
       }
