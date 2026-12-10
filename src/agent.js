@@ -6,7 +6,7 @@ const { google } = require('googleapis');
 const { findDeltaParts, routeCatalog, deltaReply } = require('./delta-inventory');
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-const BOT_VERSION = '2026-12-10-separate-social-brands';
+const BOT_VERSION = '2026-12-10-public-social-comments';
 console.log(`[BOT VERSION] ${BOT_VERSION}`);
 
 // ── Business rules ──────────────────────────────────────────────────────────
@@ -1411,7 +1411,7 @@ function businessHoursReply(brand, english) {
     : `${brand}: ${BIZ.hours}`;
 }
 
-function socialReply(text, brand) {
+function socialReply(text, brand, publicComment = false) {
   const normalized = normalizeProductText(text);
   const english = isEnglishMessage(text)
     || /\b(?:what|where|when|how much|price|pricing|quote|hours|location|address|open|in stock|do you)\b/.test(normalized);
@@ -1435,6 +1435,9 @@ function socialReply(text, brand) {
       return deltaMedleyLocationReply(english);
     }
     return english ? `Tires Depot is at ${BIZ.address}.` : `Tires Depot está en ${BIZ.address}.`;
+  }
+  if (publicComment && !/\b(?:que venden|que ofrecen|what do you sell|what do you offer)\b/.test(normalized)) {
+    return null;
   }
   if (isDelta) {
     return english ? 'Hi! I’m the Delta Truck Parts virtual assistant. We sell parts for trucks. How can I help?'
@@ -2594,4 +2597,4 @@ function getLeadsCSV() {
   }
 }
 
-module.exports = { handleMessage, getLeadsCSV, BIZ, FINANCE_OPTIONS };
+module.exports = { handleMessage, socialReply, getLeadsCSV, BIZ, FINANCE_OPTIONS };

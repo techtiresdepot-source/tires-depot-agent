@@ -3,7 +3,9 @@
 require('dotenv').config();
 const express = require('express');
 const crypto  = require('crypto');
-const { handleMessage, getLeadsCSV } = require('./agent');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { handleMessage, socialReply, getLeadsCSV } = require('./agent');
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
@@ -41,12 +43,16 @@ const socialAccounts = [
     pageId: process.env.META_TIRES_PAGE_ID,
     instagramId: process.env.META_TIRES_INSTAGRAM_ID,
     pageToken: process.env.META_TIRES_PAGE_ACCESS_TOKEN,
+    commentToken: process.env.META_TIRES_COMMENT_ACCESS_TOKEN,
+    instagramCommentToken: process.env.META_TIRES_INSTAGRAM_COMMENT_ACCESS_TOKEN,
   },
   {
     brand: 'delta',
     pageId: process.env.META_DELTA_PAGE_ID,
     instagramId: process.env.META_DELTA_INSTAGRAM_ID,
     pageToken: process.env.META_DELTA_PAGE_ACCESS_TOKEN,
+    commentToken: process.env.META_DELTA_COMMENT_ACCESS_TOKEN,
+    instagramCommentToken: process.env.META_DELTA_INSTAGRAM_COMMENT_ACCESS_TOKEN,
   },
 ];
 
@@ -57,7 +63,7 @@ function findSocialAccount(platform, accountId) {
   );
   if (matches.length !== 1) return null;
   const [account] = matches;
-  return account.pageId && account.pageToken ? account : null;
+  return account.pageId ? account : null;
 }
 
 async function sendInstagramOrFB(account, recipientId, text) {
@@ -74,6 +80,69 @@ async function sendInstagramOrFB(account, recipientId, text) {
   if (!res.ok) {
     const result = await res.json().catch(() => ({}));
     console.error('[SOCIAL SEND ERROR]', account.brand, res.status, result.error?.code);
+  }
+}
+
+const commentStateDir = process.env.META_SOCIAL_COMMENT_STATE_DIR
+  || (process.env.RAILWAY_VOLUME_MOUNT_PATH
+    ? path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH, 'social-comment-replies')
+    : null);
+
+function publicCommentEvent(platform, account, change) {
+  const data = change?.value;
+  if (!data?.from?.id || data.is_hidden) return null;
+  if ([account.pageId, account.instagramId, data.self_ig_scoped_id].includes(data.from.id)) return null;
+  if (platform === 'page') {
+    if (change.field !== 'feed' || data.item !== 'comment' || data.verb !== 'add') return null;
+    if (!data.post_id?.startsWith(`${account.pageId}_`)) return null;
+    if (data.parent_id && data.parent_id !== data.post_id) return null;
+    return { id: data.comment_id, text: data.message };
+  }
+  if (change.field !== 'comments' || data.parent_id || !data.media?.id) return null;
+  return { id: data.id, text: data.text };
+}
+
+async function replyToPublicComments(platform, account, changes) {
+  const enabled = platform === 'page' ? process.env.META_FACEBOOK_COMMENT_REPLIES
+    : process.env.META_INSTAGRAM_COMMENT_REPLIES;
+  const token = platform === 'page' ? account.commentToken : account.instagramCommentToken;
+  if (enabled !== 'true' || !token || !commentStateDir) return;
+
+  for (const change of changes || []) {
+    const comment = publicCommentEvent(platform, account, change);
+    if (!comment || !/^\d+(?:_\d+)?$/.test(comment.id || '') || typeof comment.text !== 'string') continue;
+    const text = socialReply(comment.text, account.brand, true);
+    if (!text) continue;
+
+    const key = crypto.createHash('sha256').update(`${platform}:${comment.id}`).digest('hex');
+    const marker = path.join(commentStateDir, key);
+    try {
+      await fs.mkdir(commentStateDir, { recursive: true });
+      await fs.writeFile(marker, '', { flag: 'wx', mode: 0o600 });
+    } catch (err) {
+      if (err.code !== 'EEXIST') console.error('[SOCIAL COMMENT STATE ERROR]', err.code);
+      continue;
+    }
+
+    try {
+      const edge = platform === 'page' ? 'comments' : 'replies';
+      const response = await fetch(`https://graph.facebook.com/v23.0/${comment.id}/${edge}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: new URLSearchParams({ message: text }),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (response.ok) {
+        console.log('[SOCIAL COMMENT REPLIED]', account.brand, platform);
+      } else {
+        const body = await response.json().catch(() => ({}));
+        console.error('[SOCIAL COMMENT ERROR]', account.brand, platform, response.status, body.error?.code);
+        // A definite rejection can be retried on redelivery. Keep the marker after an ambiguous failure.
+        if (response.status >= 400 && response.status < 500 && response.status !== 408) await fs.unlink(marker);
+      }
+    } catch (err) {
+      console.error('[SOCIAL COMMENT ERROR]', account.brand, platform, err.name);
+    }
   }
 }
 
@@ -140,6 +209,8 @@ app.post('/webhook', async (req, res) => {
           console.warn('[SOCIAL ACCOUNT UNCONFIGURED]', platform, entry.id || 'missing ID');
           continue;
         }
+        await replyToPublicComments(platform, account, entry.changes);
+        if (!account.pageToken) continue;
         for (const messaging of entry.messaging || []) {
           const msg = messaging.message;
           const sender = messaging.sender?.id;
