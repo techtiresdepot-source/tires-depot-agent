@@ -6,7 +6,7 @@ const { google } = require('googleapis');
 const { findDeltaParts, routeCatalog, deltaReply } = require('./delta-inventory');
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-const BOT_VERSION = '2026-12-10-shared-greeting-delta-sku';
+const BOT_VERSION = '2026-12-10-delta-inventory-volume';
 console.log(`[BOT VERSION] ${BOT_VERSION}`);
 
 // ── Business rules ──────────────────────────────────────────────────────────
@@ -1381,6 +1381,7 @@ function handleDeltaInquiry(text, session) {
   return deltaReply(snapshot, deltaMatch, {
     asOfToday,
     english,
+    useApprovedSnapshot: process.env.DELTA_INVENTORY_VALIDITY === 'until-replaced',
     maxAgeDays: process.env.DELTA_INVENTORY_MAX_AGE_DAYS
       ? Number(process.env.DELTA_INVENTORY_MAX_AGE_DAYS) : NaN,
     currency: process.env.DELTA_INVENTORY_CURRENCY,

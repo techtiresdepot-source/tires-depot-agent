@@ -53,7 +53,7 @@ function routeCatalog({ brand, tireSize, deltaMatch }) {
   return 'clarify';
 }
 
-function deltaReply(snapshot, match, { asOfToday, maxAgeDays, currency, english = false }) {
+function deltaReply(snapshot, match, { asOfToday, maxAgeDays, currency, english = false, useApprovedSnapshot = false }) {
   if (match.kind !== 'sku' || match.items.length !== 1) {
     const options = match.items.map(item => `${item.sku}: ${item.description}`).join('\n');
     if (english) {
@@ -67,7 +67,9 @@ function deltaReply(snapshot, match, { asOfToday, maxAgeDays, currency, english 
   const item = match.items[0];
   const label = `${item.sku}: ${item.description}`;
   const age = (Date.parse(asOfToday) - Date.parse(snapshot.asOf)) / 86_400_000;
-  if (!Number.isInteger(maxAgeDays) || maxAgeDays < 0 || !Number.isInteger(age) || age < 0 || age > maxAgeDays) {
+  const validAge = Number.isInteger(age) && age >= 0;
+  const withinAgeLimit = Number.isInteger(maxAgeDays) && maxAgeDays >= 0 && age <= maxAgeDays;
+  if (!validAge || (!useApprovedSnapshot && !withinAgeLimit)) {
     return english ? `I found ${label}. I’ll need to verify current stock and pricing.`
       : `Encontré ${label}. Necesito verificar la disponibilidad y el precio actuales.`;
   }
