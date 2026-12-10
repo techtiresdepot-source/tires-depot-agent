@@ -99,7 +99,7 @@ function publicCommentEvent(platform, account, change) {
     return { id: data.comment_id, text: data.message };
   }
   if (change.field !== 'comments' || data.parent_id || !data.media?.id) return null;
-  return { id: data.id, text: data.text };
+  return { id: data.comment_id ?? data.id, text: data.text };
 }
 
 async function replyToPublicComments(platform, account, changes) {
