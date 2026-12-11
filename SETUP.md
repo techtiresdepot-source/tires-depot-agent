@@ -142,3 +142,32 @@ If you need help with the setup, contact your developer or reach out to:
 - Anthropic docs: https://docs.anthropic.com
 - Meta webhook docs: https://developers.facebook.com/docs/whatsapp/cloud-api/webhooks
 - WooCommerce REST API: https://woocommerce.github.io/woocommerce-rest-api-docs
+
+## Delta Truck Parts inventory
+
+Delta uses a separate catalog. When a new Apple Numbers inventory arrives by email, save the attachment privately and use the inventory's effective date, not the email or download date. The importer expects one table with the headers `Inventory`, `On Hand`, and `Sales Price`.
+
+Install `numbers-parser` in the environment running the importer. Then run:
+
+```sh
+python3 scripts/import-delta-inventory.py /path/inventory.numbers /private/path/delta-catalog.json --as-of YYYY-MM-DD
+```
+
+Review the reported product count and entries with missing stock or price. Store the output outside the repository in private storage. The importer replaces the previous snapshot only after reading and validating the input.
+
+Set `DELTA_INVENTORY_PATH` to the private JSON path to enable routing on WhatsApp. Before quoting, set `DELTA_INVENTORY_MAX_AGE_DAYS` to the agreed freshness limit and `DELTA_INVENTORY_CURRENCY` to the confirmed currency code. Without those settings the bot can identify parts but cannot quote an unverified price. Tires Depot continues to use WooCommerce.
+
+The WhatsApp greeting identifies both companies. If the catalog file is unavailable, it asks to verify Delta stock and prices. The approved snapshot can remain active until it is replaced by setting `DELTA_INVENTORY_VALIDITY=until-replaced` explicitly. Leave this setting unset to require a maximum age.
+
+In Railway, attach a persistent volume mounted at `/delta-inventory` and set `DELTA_INVENTORY_PATH=/delta-inventory/delta-catalog.json`. The authenticated `scripts/update-delta-inventory.sh` helper validates the local workbook, keeps a dated copy in the volume, updates the active file, and downloads it to verify byte-for-byte integrity. This updates the data without a code deploy.
+
+## Facebook and Instagram private messages
+
+The two businesses share one WhatsApp contact number, but the inbound webhook must identify the social account that received the message. The account IDs and sending credentials are configured in Railway:
+
+| Brand | Facebook Page ID | Linked Instagram account ID | Page access token |
+| --- | --- | --- | --- |
+| Tires Depot | `META_TIRES_PAGE_ID` | `META_TIRES_INSTAGRAM_ID` | `META_TIRES_PAGE_ACCESS_TOKEN` |
+| Delta Truck Parts | `META_DELTA_PAGE_ID` | `META_DELTA_INSTAGRAM_ID` | `META_DELTA_PAGE_ACCESS_TOKEN` |
+
+Use one Page access token per brand. Configure Meta webhooks for the `messages` field for each channel. Facebook requires the app's Messenger permissions. Instagram here uses a professional account linked to the corresponding Facebook Page and requires the Instagram messaging permission. The bot skips unknown, mismatched, and unconfigured accounts. Keep the WhatsApp access token separate. Verify each channel with an inbound message to its own account before relying on automated replies.
