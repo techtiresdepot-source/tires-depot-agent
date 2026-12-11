@@ -6,7 +6,7 @@ const { google } = require('googleapis');
 const { findDeltaParts, routeCatalog, deltaReply } = require('./delta-inventory');
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-const BOT_VERSION = '2026-12-10-tire-cart-service-quantities';
+const BOT_VERSION = '2026-12-11-balance-eligible-mounted-tires';
 console.log(`[BOT VERSION] ${BOT_VERSION}`);
 
 // ── Business rules ──────────────────────────────────────────────────────────
@@ -21,7 +21,7 @@ const BIZ = {
   creditSurcharge: 0.03, // 3% surcharge for credit card payments
   cashDiscount: false,   // no cash discount
   mountDiscount: 5,
-  balancing: 35,       // optional when mounting with us
+  balancing: 35,       // optional for steer and all-position tires mounted with us
   freeDeliveryZone: 'área de Miami',
   weeklyDeliveryZone: 'West Palm Beach los jueves',
   phone: '+1 (786) 518-5105',  // public WhatsApp for social inquiries
@@ -979,8 +979,17 @@ function fulfillmentQuestion(text, session) {
 const MOUNT_SERVICE_QUESTIONS = {
   valves: [`¿Quieres válvulas nuevas ($${BIZ.valve} por llanta)?`, `Would you like new valves ($${BIZ.valve} per tire)?`],
   balance: [`¿Quieres balancear las llantas ($${BIZ.balancing} por llanta)?`, `Would you like tire balancing ($${BIZ.balancing} per tire)?`],
-  balanceQty: ['¿Cuántas llantas quieres balancear?', 'How many tires would you like balanced?'],
+  balanceQty: ['¿Cuántas llantas delanteras o All Position quieres balancear?', 'How many steer or all-position tires would you like balanced?'],
 };
+
+function eligibleBalanceQuantity(session) {
+  if (session.modalidad !== 'monte') return 0;
+  return session.cartLines.reduce((total, line) => {
+    const position = normalizePosition(line.tire?.position || line.position || '');
+    if (!line.tire || !line.qty || !offersMounting(line.size)) return total;
+    return position === 'steer' || position === 'all position' ? total + line.qty : total;
+  }, 0);
+}
 
 function finalCartReviewReply(text, session) {
   session.awaitingCartConfirmation = true;
@@ -991,18 +1000,20 @@ function finalCartReviewReply(text, session) {
     pickup: english ? 'Pickup' : 'Recogida en tienda',
   };
   const services = [fulfillment[session.modalidad]];
-  const options = session.mountServices;
+  const options = session.modalidad === 'monte' ? session.mountServices : null;
+  const balanceQty = Math.min(options?.balanceQty || 0, eligibleBalanceQuantity(session));
   if (options?.valves) services.push(english ? 'New valves' : 'Válvulas nuevas');
   if (options?.disposal) services.push(english ? 'Old tire disposal' : 'Manejo de llantas viejas');
-  if (options?.balanceQty) services.push(english ? `Balancing: ${options.balanceQty}` : `Balanceo: ${options.balanceQty} llanta(s)`);
+  if (balanceQty) services.push(english ? `Balancing: ${balanceQty}` : `Balanceo: ${balanceQty} llanta(s)`);
   return `${cartSummary(session, text, false)}\n${services.join(' · ')}\n\n${cartReviewQuestion(text, session)}`;
 }
 
 function confirmedCartQuote(text, session) {
   const english = isEnglishMessage(text, session);
   const lines = session.cartLines.filter(line => line.tire && line.qty);
-  const { valves, disposal, balanceQty } = session.mountServices || {};
   const mount = session.modalidad === 'monte';
+  const { valves, disposal } = mount ? session.mountServices || {} : {};
+  const balanceQty = Math.min(session.mountServices?.balanceQty || 0, eligibleBalanceQuantity(session));
   const totals = { vc: 0, disc: 0, tax: 0, mc: 0, disposal: 0, grand: 0 };
   const quote = [english ? '*QUOTE*' : '*COTIZACIÓN*'];
   const money = value => `$${value.toFixed(2)}`;
@@ -1011,7 +1022,7 @@ function confirmedCartQuote(text, session) {
     for (const key of Object.keys(totals)) totals[key] += cost[key];
     quote.push(`🛞 ${qty}x ${tire.name || `${tire.brand} ${size}`} — ${money(cost.tireT)}`);
   }
-  const balancing = mount ? (balanceQty || 0) * BIZ.balancing : 0;
+  const balancing = balanceQty * BIZ.balancing;
   if (totals.vc) quote.push(`${english ? 'Valves' : 'Válvulas'}: ${money(totals.vc)}`);
   if (totals.mc) quote.push(`${english ? 'Mounting' : 'Montaje'}: ${money(totals.mc)}`);
   if (totals.disc) quote.push(`${english ? 'Mounting discount' : 'Descuento por montaje'}: -${money(totals.disc)}`);
@@ -1281,7 +1292,7 @@ REGLAS DE PRECIOS:
 - Monte: $${BIZ.mountStandard}/llanta estándar y 315/65R22.5 | $${BIZ.mountLarge}/llanta para ${BIZ.largeMountSizes.join(' y ')}.
 - Válvula: ${BIZ.valve}/llanta — OPCIONAL. Pregunta solo el precio, sin explicar cuándo aplica.
 - Desecho de llantas viejas: $${BIZ.disposal}/llanta regular o $${BIZ.disposalBalloon}/llanta balón 425 o 445. Es opcional y aplica cuando monta con nosotros.
-- Balanceo: ${BIZ.balancing}/llanta — opcional para cualquier posición cuando monta con nosotros.
+- Balanceo: $${BIZ.balancing}/llanta. Ofrécelo solo si el cliente eligió montar con nosotros y lleva llantas delanteras (Steer) o All Position. Solo esas llantas cuentan para la cantidad de balanceo.
 - Descuento: -${BIZ.mountDiscount}/llanta al montar con nosotros — se descuenta del precio de la llanta, por lo que también reduce la base del tax
 - Free delivery en el área de Miami. Otros condados tienen costo adicional.
 - Cobertura de delivery: solo área de Miami. Los jueves vamos hasta West Palm Beach. Fuera de esa cobertura NO ofrezcas delivery, NO ofrezcas "otra opción" y NO preguntes nada más. Si el cliente pide asesor, transfiere a asesor.
@@ -1333,6 +1344,7 @@ PASO 3 — BÚSQUEDA DE LLANTAS:
   2. *Free delivery* → sin monte, sin descuento de monte, free delivery área de Miami
   3. *Pickup* → sin monte, sin descuento, el cliente recoge en tienda
 - NUNCA incluyas monte en la cotización si el cliente no confirmó explícitamente que va a montar.
+- Si eligió delivery o recogida, pasa directo a la revisión del pedido sin ofrecer válvulas, desecho, balanceo ni otros servicios de taller.
 - Si el cliente dice 'llevarme las gomas', 'paso a buscarlas', 'recoger', 'pickup', 'solo quiero las gomas' → es Pickup.
 - Cuando menciones delivery en preguntas o respuestas, SIEMPRE especifica: 'delivery gratis en el área de Miami'. Los jueves también vamos hasta West Palm Beach. Fuera de Miami/West Palm Beach jueves, no ofrezcas nada ni preguntes otra opción.
 - SIEMPRE incluye todas las selecciones previas en la cotización final, no solo la última.
@@ -1692,6 +1704,14 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
     return reply;
   };
 
+  if ((session.mountServiceStep || session.awaitingCartConfirmation)
+      && (fulfillment === 'pickup' || fulfillment === 'delivery')) {
+    session.modalidad = fulfillment;
+    session.mountServiceStep = null;
+    session.mountServices = null;
+    return sendCheckoutReply(finalCartReviewReply(text, session));
+  }
+
   if (session.mountServiceStep) {
     const step = session.mountServiceStep;
     const answer = normalizeProductText(text);
@@ -1705,8 +1725,12 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
         ? `Would you like us to dispose of your old tires (${rates})?`
         : `¿Quieres que nos encarguemos de tus llantas viejas (${rates})?`;
     };
+    const max = eligibleBalanceQuantity(session);
+    if (!max && (step === 'balance' || step === 'balanceQty')) {
+      session.mountServiceStep = null;
+      return sendCheckoutReply(finalCartReviewReply(text, session));
+    }
     if (step === 'balanceQty') {
-      const max = session.cartLines.reduce((sum, line) => sum + (offersMounting(line.size) ? line.qty : 0), 0);
       const amount = no || answer === '0' ? 0
         : /^(?:todas|all)(?:\b|$)/.test(answer) ? max
         : (extractBareQuantity(answer.replace(/^(?:las|los|the) /, '')) || extractGeneralQuantity(answer));
@@ -1724,7 +1748,7 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
         session.mountServiceStep = 'disposal';
       } else if (step === 'disposal') {
         options.disposal = yes;
-        session.mountServiceStep = 'balance';
+        session.mountServiceStep = max ? 'balance' : null;
       } else {
         session.mountServiceStep = yes ? 'balanceQty' : null;
       }
