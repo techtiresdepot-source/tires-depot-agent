@@ -6,7 +6,7 @@ const { google } = require('googleapis');
 const { findDeltaParts, routeCatalog, deltaReply } = require('./delta-inventory');
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-const BOT_VERSION = '2026-12-11-balance-eligible-mounted-tires';
+const BOT_VERSION = '2026-12-11-reservation-and-two-tire-balancing';
 console.log(`[BOT VERSION] ${BOT_VERSION}`);
 
 // ── Business rules ──────────────────────────────────────────────────────────
@@ -22,6 +22,7 @@ const BIZ = {
   cashDiscount: false,   // no cash discount
   mountDiscount: 5,
   balancing: 35,       // optional for steer and all-position tires mounted with us
+  balanceServiceQuantity: 2,
   freeDeliveryZone: 'área de Miami',
   weeklyDeliveryZone: 'West Palm Beach los jueves',
   phone: '+1 (786) 518-5105',  // public WhatsApp for social inquiries
@@ -580,6 +581,50 @@ function extractEmail(text) {
   return m ? m[0].toLowerCase() : null;
 }
 
+const RESERVATION_FIELDS = {
+  name: ['Nombre completo', 'Full name'],
+  company: ['Empresa (o «No aplica»)', 'Company (or “Not applicable”)'],
+  address: ['Dirección completa', 'Full address'],
+  email: ['Correo electrónico', 'Email address'],
+};
+
+function reservationDetailsQuestion(english, fields=Object.keys(RESERVATION_FIELDS)) {
+  const heading = english
+    ? 'Could you send these details in one message to reserve your order?'
+    : '¿Me compartes estos datos en un solo mensaje para reservar tu pedido?';
+  return [heading, ...fields.map(field => `${RESERVATION_FIELDS[field][english ? 1 : 0]}:`)].join('\n');
+}
+
+function captureReservationDetails(text, data) {
+  const patterns = {
+    name: /^(?:nombre(?: completo)?|full name|name)$/i,
+    company: /^(?:empresa|compa[nñ][ií]a|company)(?:\s*\([^)]*\))?$/i,
+    address: /^(?:direcci[oó]n(?: completa)?|(?:full |billing )?address)$/i,
+    email: /^(?:correo(?: electr[oó]nico)?|e-?mail(?: address)?)$/i,
+  };
+  const rows = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const missing = Object.keys(RESERVATION_FIELDS).filter(field => data[field] === undefined);
+  const entries = rows.flatMap(line => {
+    const colon = line.indexOf(':');
+    if (colon < 0) return [];
+    const label = line.slice(0, colon).trim().replace(/^[-*]\s*/, '');
+    const field = Object.keys(patterns).find(key => patterns[key].test(label));
+    return field ? [[field, line.slice(colon + 1).trim()]] : [];
+  });
+  if (!entries.length && rows.length === missing.length) {
+    entries.push(...missing.map((field, index) => [field, rows[index]]));
+  }
+  for (const [field, value] of entries) {
+    if (!value) continue;
+    if (field === 'email') {
+      const email = extractEmail(value);
+      if (email) data.email = email;
+    } else {
+      data[field] = field === 'company' && /^(?:no|ninguna|no aplica|n\/?a|none|not applicable)$/i.test(value) ? '' : value;
+    }
+  }
+}
+
 // ── Sessions ─────────────────────────────────────────────────────────────────
 const sessions = new Map();
 const DEFAULT_POSITION_KEY = 'default';
@@ -978,17 +1023,18 @@ function fulfillmentQuestion(text, session) {
 
 const MOUNT_SERVICE_QUESTIONS = {
   valves: [`¿Quieres válvulas nuevas ($${BIZ.valve} por llanta)?`, `Would you like new valves ($${BIZ.valve} per tire)?`],
-  balance: [`¿Quieres balancear las llantas ($${BIZ.balancing} por llanta)?`, `Would you like tire balancing ($${BIZ.balancing} per tire)?`],
-  balanceQty: ['¿Cuántas llantas delanteras o All Position quieres balancear?', 'How many steer or all-position tires would you like balanced?'],
+  balance: [
+    `¿Quieres balancear dos llantas ($${BIZ.balancing * BIZ.balanceServiceQuantity} en total)?`,
+    `Would you like two tires balanced ($${BIZ.balancing * BIZ.balanceServiceQuantity} total)?`,
+  ],
 };
 
-function eligibleBalanceQuantity(session) {
-  if (session.modalidad !== 'monte') return 0;
-  return session.cartLines.reduce((total, line) => {
+function canOfferBalancing(session) {
+  return session.modalidad === 'monte' && session.cartLines.some(line => {
     const position = normalizePosition(line.tire?.position || line.position || '');
-    if (!line.tire || !line.qty || !offersMounting(line.size)) return total;
-    return position === 'steer' || position === 'all position' ? total + line.qty : total;
-  }, 0);
+    return line.tire && line.qty && offersMounting(line.size)
+      && (position === 'steer' || position === 'all position');
+  });
 }
 
 function finalCartReviewReply(text, session) {
@@ -1001,7 +1047,7 @@ function finalCartReviewReply(text, session) {
   };
   const services = [fulfillment[session.modalidad]];
   const options = session.modalidad === 'monte' ? session.mountServices : null;
-  const balanceQty = Math.min(options?.balanceQty || 0, eligibleBalanceQuantity(session));
+  const balanceQty = options?.balance && canOfferBalancing(session) ? BIZ.balanceServiceQuantity : 0;
   if (options?.valves) services.push(english ? 'New valves' : 'Válvulas nuevas');
   if (options?.disposal) services.push(english ? 'Old tire disposal' : 'Manejo de llantas viejas');
   if (balanceQty) services.push(english ? `Balancing: ${balanceQty}` : `Balanceo: ${balanceQty} llanta(s)`);
@@ -1013,7 +1059,7 @@ function confirmedCartQuote(text, session) {
   const lines = session.cartLines.filter(line => line.tire && line.qty);
   const mount = session.modalidad === 'monte';
   const { valves, disposal } = mount ? session.mountServices || {} : {};
-  const balanceQty = Math.min(session.mountServices?.balanceQty || 0, eligibleBalanceQuantity(session));
+  const balanceQty = session.mountServices?.balance && canOfferBalancing(session) ? BIZ.balanceServiceQuantity : 0;
   const totals = { vc: 0, disc: 0, tax: 0, mc: 0, disposal: 0, grand: 0 };
   const quote = [english ? '*QUOTE*' : '*COTIZACIÓN*'];
   const money = value => `$${value.toFixed(2)}`;
@@ -1032,7 +1078,7 @@ function confirmedCartQuote(text, session) {
   if (mount) quote.push(`📍 ${BIZ.serviceAddress} | ${english ? 'No appointment required' : 'Sin cita previa'}`);
   if (session.modalidad === 'delivery') quote.push(english ? '🚚 Free delivery in the Miami area' : '🚚 Delivery gratis en el área de Miami');
   if (session.modalidad === 'pickup') quote.push(`📦 ${BIZ.address}`);
-  quote.push('', english ? 'Do you confirm the order?' : '¿Confirmamos el pedido?');
+  quote.push('', english ? 'Shall we reserve your order?' : '¿Reservamos tu pedido?');
   session.lastQuoteTotal = (totals.grand + balancing).toFixed(2);
   session.confirmedOrderLines = lines
     .map(({ tire, qty, size, position }) => `${qty}x ${tire.brand} ${size}${position ? ' ' + position : ''}`)
@@ -1292,7 +1338,7 @@ REGLAS DE PRECIOS:
 - Monte: $${BIZ.mountStandard}/llanta estándar y 315/65R22.5 | $${BIZ.mountLarge}/llanta para ${BIZ.largeMountSizes.join(' y ')}.
 - Válvula: ${BIZ.valve}/llanta — OPCIONAL. Pregunta solo el precio, sin explicar cuándo aplica.
 - Desecho de llantas viejas: $${BIZ.disposal}/llanta regular o $${BIZ.disposalBalloon}/llanta balón 425 o 445. Es opcional y aplica cuando monta con nosotros.
-- Balanceo: $${BIZ.balancing}/llanta. Ofrécelo solo si el cliente eligió montar con nosotros y lleva llantas delanteras (Steer) o All Position. Solo esas llantas cuentan para la cantidad de balanceo.
+- Balanceo: $${BIZ.balancing}/llanta. Ofrécelo solo si el cliente eligió montar con nosotros y lleva llantas delanteras (Steer) o All Position. Si acepta, incluye dos balanceos sin pedir cantidad.
 - Descuento: -${BIZ.mountDiscount}/llanta al montar con nosotros — se descuenta del precio de la llanta, por lo que también reduce la base del tax
 - Free delivery en el área de Miami. Otros condados tienen costo adicional.
 - Cobertura de delivery: solo área de Miami. Los jueves vamos hasta West Palm Beach. Fuera de esa cobertura NO ofrezcas delivery, NO ofrezcas "otra opción" y NO preguntes nada más. Si el cliente pide asesor, transfiere a asesor.
@@ -1352,16 +1398,10 @@ PASO 3 — BÚSQUEDA DE LLANTAS:
 MANEJO DE PREGUNTAS FUERA DEL FLUJO (crítico):
 - Si el cliente pregunta algo general (monte, válvula, delivery, ubicación) mientras ya hay una búsqueda activa → responde brevemente y LUEGO retoma: si ya mostraste opciones di "Retomando tu búsqueda, ¿cuál de estas opciones prefieres?" y repite la lista COMPLETA de opciones disponibles. NUNCA reduzcas la lista a 3 si originalmente había más opciones. NUNCA pidas de nuevo la medida o posición si ya las tienes.
 
-PASO 4 — CONFIRMACIÓN Y DATOS DEL CLIENTE:
-- Después de mostrar cotización final → pregunta: "¿Confirmamos el pedido?"
-- Si el cliente confirma → solicita los datos para la factura UNO POR UNO, en mensajes separados y en este orden:
-  1. Nombre completo (siempre pedirlo — el nombre de WhatsApp puede ser apodo o empresa, no es confiable)
-  2. Empresa (si aplica)
-  3. Dirección completa (siempre necesaria para la factura, independientemente de si es pickup, delivery o monte)
-  4. Teléfono — ya lo tienes en [CUSTOMER PHONE], no lo pidas
-  5. Correo electrónico
-- Nunca intentes interpretar un bloque desordenado con todos los datos. Pregunta y guarda un solo campo por turno.
-- Después de recibir el correo, pregunta si quiere inscribirse en la lista de correos para recibir información sobre promociones. Cuando responda sí o no, el sistema registra el pedido y esa preferencia en Google Sheets; después agradece y cierra según la modalidad. NO vuelvas a preguntar "¿Confirmamos el pedido?".
+PASO 4 — RESERVA Y DATOS DEL CLIENTE:
+- Después de mostrar la cotización final, pregunta: "¿Reservamos tu pedido?"
+- Si el cliente acepta, pide en un solo mensaje su nombre completo, empresa (o «No aplica»), dirección completa y correo electrónico. El teléfono ya está en [CUSTOMER PHONE].
+- Si falta algún dato, pide solo los pendientes. Agradece cuando estén completos y deja la reserva para revisión del equipo.
 - Cierra con una frase según la modalidad:
   - Pickup → "Puedes pasar a recoger tu pedido en *12301 NW 116th Ave, Suite 106, Medley FL 33178* en horario Lun–Vie 9am–5pm | Sáb 9am–1pm."
   - Delivery → "Tu pedido será entregado en la dirección indicada. Te avisamos cuando salga."
@@ -1567,6 +1607,62 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
   session.hasIntroduced = true;
   if (!session.language || isEnglishMessage(text)) session.language = initialLanguageFromText(text);
 
+  if (session.awaitingInvoiceData) {
+    const english = isEnglishMessage(text, session);
+    session.invoiceData = session.invoiceData || {};
+    captureReservationDetails(text, session.invoiceData);
+    const missing = Object.keys(RESERVATION_FIELDS).filter(field => session.invoiceData[field] === undefined);
+    if (missing.length) {
+      const reply = reservationDetailsQuestion(english, missing);
+      session.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
+      if (session.history.length > 6) session.history = session.history.slice(-6);
+      return reply;
+    }
+
+    const emailInText = session.invoiceData.email;
+    session.email = emailInText;
+    session.orderEmail = emailInText;
+
+    const orderLines  = session.confirmedOrderLines || 'ver cotización';
+    const orderModal  = session.confirmedModalidad  || session.modalidad || 'pendiente';
+    const orderTotal  = session.lastQuoteTotal
+      ? '$' + parseFloat(session.lastQuoteTotal).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2})
+      : '';
+
+    session.pendingOrder = {
+      name:      session.invoiceData.name,
+      company:   session.invoiceData.company,
+      address:   session.invoiceData.address,
+      phone:     session.phone || userId,
+      email:     emailInText,
+      order:     orderLines,
+      total:     orderTotal,
+      modalidad: orderModal,
+    };
+    session.awaitingInvoiceData = false;
+    if (!SHEETS_ORDER_LOGGING_ENABLED) {
+      session.orderCompleted = true;
+      session.conversationEnded = true;
+      const reply = english
+        ? 'Thanks. Your order details are here in WhatsApp for our team to review.'
+        : 'Gracias. Los datos de tu pedido quedaron en este chat para que nuestro equipo los revise.';
+      session.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
+      if (session.history.length > 6) session.history = session.history.slice(-6);
+      console.log('[ORDER MANUAL REVIEW]');
+      return reply;
+    }
+
+    console.log(`[ORDER CONFIRMED] name=${session.invoiceData.name} order=${orderLines} total=${orderTotal} modalidad=${orderModal}`);
+    session.awaitingPromoAnswer = true;
+    const reply = english
+      ? 'Would you like to join our email list to receive information about promotions?'
+      : '¿Quieres inscribirte en nuestra lista de correos para recibir información sobre promociones?';
+    session.history.push({ role: 'user', content: text });
+    session.history.push({ role: 'assistant', content: reply });
+    if (session.history.length > 6) session.history = session.history.slice(-6);
+    return reply;
+  }
+
   const deltaResponse = isWA && handleDeltaInquiry(text, session);
   if (deltaResponse) {
     return withInitialAssistantIntro(deltaResponse, text, isFirstInteraction, session);
@@ -1725,33 +1821,21 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
         ? `Would you like us to dispose of your old tires (${rates})?`
         : `¿Quieres que nos encarguemos de tus llantas viejas (${rates})?`;
     };
-    const max = eligibleBalanceQuantity(session);
-    if (!max && (step === 'balance' || step === 'balanceQty')) {
+    const canBalance = canOfferBalancing(session);
+    if (step === 'balance' && !canBalance) {
       session.mountServiceStep = null;
       return sendCheckoutReply(finalCartReviewReply(text, session));
     }
-    if (step === 'balanceQty') {
-      const amount = no || answer === '0' ? 0
-        : /^(?:todas|all)(?:\b|$)/.test(answer) ? max
-        : (extractBareQuantity(answer.replace(/^(?:las|los|the) /, '')) || extractGeneralQuantity(answer));
-      // A service quantity never reaches the product-option parser.
-      if (amount === null || amount > max) {
-        const limit = english ? `You can balance up to ${max} tires.` : `Puedes balancear hasta ${max} llantas.`;
-        return sendCheckoutReply(`${limit} ${question(step)}`);
-      }
-      options.balanceQty = amount;
-      session.mountServiceStep = null;
+    if (!yes && !no) return sendCheckoutReply(question(step));
+    if (step === 'valves') {
+      options.valves = yes;
+      session.mountServiceStep = 'disposal';
+    } else if (step === 'disposal') {
+      options.disposal = yes;
+      session.mountServiceStep = canBalance ? 'balance' : null;
     } else {
-      if (!yes && !no) return sendCheckoutReply(question(step));
-      if (step === 'valves') {
-        options.valves = yes;
-        session.mountServiceStep = 'disposal';
-      } else if (step === 'disposal') {
-        options.disposal = yes;
-        session.mountServiceStep = max ? 'balance' : null;
-      } else {
-        session.mountServiceStep = yes ? 'balanceQty' : null;
-      }
+      options.balance = yes;
+      session.mountServiceStep = null;
     }
     return sendCheckoutReply(session.mountServiceStep
       ? question(session.mountServiceStep)
@@ -1768,7 +1852,7 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
     session.awaitingCartAction = false;
     session.awaitingFulfillment = false;
     session.modalidad = fulfillment;
-    session.mountServices = { valves: false, disposal: false, balanceQty: 0 };
+    session.mountServices = { valves: false, disposal: false, balance: false };
     if (fulfillment === 'monte') {
       session.mountServiceStep = 'valves';
       return sendCheckoutReply(MOUNT_SERVICE_QUESTIONS.valves[english ? 1 : 0]);
@@ -1895,19 +1979,12 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
     }
   }
 
-  const confirmsOrder = /^(?:s[ií]|yes|confirmo|confirmamos|correcto|de acuerdo|ok|okay|dale)[.! ]*$/i.test(text);
+  const confirmsOrder = /^(?:s[ií]|yes|confirmo|confirmamos|correcto|de acuerdo|ok|okay|dale|res[eé]rvalo|reserva(?:mos)?|book it)[.! ]*$/i.test(text);
   if (session.awaitingOrderConfirmation && confirmsOrder) {
     session.awaitingOrderConfirmation = false;
     session.awaitingInvoiceData = true;
     session.invoiceData = {};
-    session.invoiceField = 'name';
-    const reply = isEnglishMessage(text, session)
-      ? 'What is the full name for the invoice?'
-      : '¿Cuál es el nombre completo para la factura?';
-    session.history.push({ role: 'user', content: text });
-    session.history.push({ role: 'assistant', content: reply });
-    if (session.history.length > 6) session.history = session.history.slice(-6);
-    return reply;
+    return sendCheckoutReply(reservationDetailsQuestion(english));
   }
 
   // Name comes from WhatsApp contact — no need to ask
@@ -1929,91 +2006,6 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
       updateLeadEmail(session.phone || userId, session.email);
       console.log(`[EMAIL] ${session.name} | ${session.email}`);
     }
-  }
-
-  // ── Capture invoice data one field at a time ──────────────────────────────
-  if (session.awaitingInvoiceData) {
-    const english = isEnglishMessage(text, session);
-    session.invoiceData = session.invoiceData || {};
-
-    if (session.invoiceField === 'name') {
-      session.invoiceData.name = text;
-      session.name = text;
-      session.invoiceField = 'company';
-      const reply = english ? 'What is the company name? Reply "none" if it does not apply.' : '¿Cuál es el nombre de la empresa? Responde "no" si no aplica.';
-      session.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
-      if (session.history.length > 6) session.history = session.history.slice(-6);
-      return reply;
-    }
-
-    if (session.invoiceField === 'company') {
-      session.invoiceData.company = /^(?:no|ninguna|no aplica|n\/?a|none|not applicable)$/i.test(text) ? '' : text;
-      session.invoiceField = 'address';
-      const reply = english ? 'What is the full billing address?' : '¿Cuál es la dirección completa para la factura?';
-      session.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
-      if (session.history.length > 6) session.history = session.history.slice(-6);
-      return reply;
-    }
-
-    if (session.invoiceField === 'address') {
-      session.invoiceData.address = text;
-      session.invoiceField = 'email';
-      const reply = english ? 'What is the email address?' : '¿Cuál es el correo electrónico?';
-      session.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
-      if (session.history.length > 6) session.history = session.history.slice(-6);
-      return reply;
-    }
-
-    const emailInText = extractEmail(text);
-    if (!emailInText) {
-      const reply = english ? 'Please send a valid email address.' : 'Envíame un correo electrónico válido.';
-      session.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
-      if (session.history.length > 6) session.history = session.history.slice(-6);
-      return reply;
-    }
-    session.invoiceData.email = emailInText;
-    session.email = emailInText;
-    session.orderEmail = emailInText;
-
-    const orderLines  = session.confirmedOrderLines || 'ver cotización';
-    const orderModal  = session.confirmedModalidad  || session.modalidad || 'pendiente';
-    const orderTotal  = session.lastQuoteTotal
-      ? '$' + parseFloat(session.lastQuoteTotal).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2})
-      : '';
-
-    session.pendingOrder = {
-      name:      session.invoiceData.name,
-      company:   session.invoiceData.company,
-      address:   session.invoiceData.address,
-      phone:     session.phone || userId,
-      email:     emailInText,
-      order:     orderLines,
-      total:     orderTotal,
-      modalidad: orderModal,
-    };
-    session.awaitingInvoiceData = false;
-    session.invoiceField = null;
-    if (!SHEETS_ORDER_LOGGING_ENABLED) {
-      session.orderCompleted = true;
-      session.conversationEnded = true;
-      const reply = english
-        ? 'Thanks. Your order details are here in WhatsApp for our team to review.'
-        : 'Gracias. Los datos de tu pedido quedaron en este chat para que nuestro equipo los revise.';
-      session.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
-      if (session.history.length > 6) session.history = session.history.slice(-6);
-      console.log('[ORDER MANUAL REVIEW]');
-      return reply;
-    }
-
-    console.log(`[ORDER CONFIRMED] name=${session.invoiceData.name} order=${orderLines} total=${orderTotal} modalidad=${orderModal}`);
-    session.awaitingPromoAnswer = true;
-    const reply = english
-      ? 'Would you like to join our email list to receive information about promotions?'
-      : '¿Quieres inscribirte en nuestra lista de correos para recibir información sobre promociones?';
-    session.history.push({ role: 'user', content: text });
-    session.history.push({ role: 'assistant', content: reply });
-    if (session.history.length > 6) session.history = session.history.slice(-6);
-    return reply;
   }
 
   // ── Detect promo subscription consent ────────────────────────────────────
