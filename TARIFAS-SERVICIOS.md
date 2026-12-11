@@ -9,7 +9,7 @@ Tabla proporcionada por Luis el 10 de diciembre de 2026. Precios en USD.
 | 385/65R22.5 | $35 |
 | 425/65R22.5 | $35 |
 
-Al ofrecer el montaje, indica la tarifa de la medida y el descuento de $5 por cada llanta que se monte con nosotros. Ofrece balanceo para cualquier posición. Pide la cantidad cuando el cliente elija balanceo y muestra el pedido completo para revisión antes de calcular el total.
+Al ofrecer el montaje, indica la tarifa de la medida y el descuento de $5 por cada llanta que se monte con nosotros. Cuando el cliente elija montaje, ofrece válvulas y desecho. Ofrece balanceo solo para las llantas delanteras (Steer) o All Position del pedido y pregunta cuántas quiere balancear si acepta. Para recogida o delivery, pasa a la revisión del pedido sin ofrecer servicios de taller. Muestra el pedido completo para revisión antes de calcular el total.
 
 | Servicio | Precio |
 | --- | ---: |
