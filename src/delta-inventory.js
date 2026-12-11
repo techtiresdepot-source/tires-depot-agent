@@ -43,6 +43,29 @@ function findDeltaParts(snapshot, query) {
   return { kind: 'description', items: matches.slice(0, 5), total: matches.length };
 }
 
+function findDeltaPartTypes(snapshot, searchTerms, details = [], accessoryTerms = []) {
+  const tokens = value => normalize(value).split(' ')
+    .filter(term => term && !QUERY_WORDS.has(term));
+  const descriptions = snapshot.items.map(item => ({
+    item,
+    words: new Set(tokens(item.description)),
+  }));
+  const alternatives = searchTerms.map(tokens).filter(words => words.length);
+  const accessoryWords = accessoryTerms.map(tokens).filter(words => words.length);
+  const criteria = details.flatMap(tokens);
+  const typed = descriptions.filter(({ words }) =>
+    alternatives.some(terms => terms.every(term => words.has(term))));
+  const matching = typed.filter(({ words }) => criteria.every(term => words.has(term)));
+  const accessoryRank = ({ words }) => Number(accessoryWords.some(terms => terms.every(term => words.has(term))));
+  const items = (matching.length ? matching : typed).sort((a, b) => accessoryRank(a) - accessoryRank(b));
+  return {
+    kind: 'description',
+    items: items.slice(0, 5).map(({ item }) => item),
+    total: items.length,
+    detailsMatched: !criteria.length || matching.length > 0,
+  };
+}
+
 function routeCatalog({ brand, tireSize, deltaMatch }) {
   if (brand === 'delta' && tireSize) return 'clarify';
   if (brand === 'tires' && deltaMatch.kind === 'sku') return 'clarify';
@@ -64,7 +87,10 @@ function deltaReply(snapshot, match, { asOfToday, maxAgeDays, currency, english 
       ? `${options}\n\n¿Me confirmas el número de parte exacto?`
       : '¿Me das el número de parte o más detalles del repuesto para buscarlo en Delta?';
   }
-  const item = match.items[0];
+  return deltaItemReply(snapshot, match.items[0], { asOfToday, maxAgeDays, currency, english, useApprovedSnapshot });
+}
+
+function deltaItemReply(snapshot, item, { asOfToday, maxAgeDays, currency, english = false, useApprovedSnapshot = false }) {
   const label = `${item.sku}: ${item.description}`;
   const age = (Date.parse(asOfToday) - Date.parse(snapshot.asOf)) / 86_400_000;
   const validAge = Number.isInteger(age) && age >= 0;
@@ -90,4 +116,4 @@ function deltaReply(snapshot, match, { asOfToday, maxAgeDays, currency, english 
     : `El inventario de Delta muestra ${item.stock} disponibles de ${label}, a ${price} por unidad.`;
 }
 
-module.exports = { findDeltaParts, routeCatalog, deltaReply };
+module.exports = { findDeltaParts, findDeltaPartTypes, routeCatalog, deltaReply, deltaItemReply };
