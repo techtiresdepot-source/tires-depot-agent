@@ -6,7 +6,7 @@ const { google } = require('googleapis');
 const { findDeltaParts, routeCatalog, deltaReply } = require('./delta-inventory');
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-const BOT_VERSION = '2026-12-11-reservation-and-two-tire-balancing';
+const BOT_VERSION = '2026-12-11-verify-prices-after-size-clarification';
 console.log(`[BOT VERSION] ${BOT_VERSION}`);
 
 // ── Business rules ──────────────────────────────────────────────────────────
@@ -370,7 +370,7 @@ function extractTireSize(text) {
 function findTireSize(text) {
   const t = String(text || '');
 
-  const commercialWithR = t.match(/\b(1[0-3])\s*R\s*[.]?\s*(2[0-9](?:\s*[.]?\s*[05])?)\b/i);
+  const commercialWithR = t.match(/(?<!\d)(1[0-3])\s*R\s*[.]?\s*(2[0-9](?:\s*[.,]?\s*[05])?)\b/i);
   if (commercialWithR) {
     const built = buildCommercialSize(commercialWithR[1], commercialWithR[2]);
     if (built) return { size: built, match: commercialWithR };
@@ -422,15 +422,19 @@ function findTireSize(text) {
   return { size, match: explicit };
 }
 
-function isRimOnlySize(text) {
+function findRimOnlySize(text) {
   const t = String(text || '').trim();
-  if (extractTireSize(t)) return false;
-  return /\b(?:rin|rim|r)?\s*(?:22\s*[.]?\s*5|24\s*[.]?\s*5|22|24)\b/i.test(t)
-    && !/\b\d{3}\s*[\/\-\s]?\s*\d{2}\b/i.test(t)
-    && !/\b1[0-3]\s*R?\s*2[0-9]/i.test(t);
+  if (/\b\d{3}\s*[\/\-\s]?\s*\d{2}\b|\b1[0-3]\s*R?\s*2[0-9]/i.test(t)) return null;
+  const rim = t.match(/\b(?:rin|rim|r)?\s*(22|24)(?:\s*[.,]?\s*5)?\b/i);
+  return rim ? `${rim[1]}.5` : null;
 }
 
-function askPreciseSizeForRimReply(text='', session=null) {
+function askPreciseSizeForRimReply(rim, text='', session=null) {
+  if (rim === '24.5') {
+    return isEnglishMessage(text, session)
+      ? 'Do you need regular 11R24.5 tires or a different size?'
+      : '¿Necesitas 11R24.5 regular u otra medida?';
+  }
   if (isEnglishMessage(text, session)) {
     return 'Is it regular 11R22.5 or low profile, like 295/75R22.5 or 275/80R22.5?';
   }
@@ -2046,7 +2050,10 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
 
   // ── Detect tire search params ─────────────────────────────────────────────
   const sizeDetails = findTireSize(text);
-  const newSize = sizeDetails?.size;
+  const regularRim = session.pendingTireRim && /^(?:la |el |the )?(?:regular(?:es)?|est[aá]ndar|standard)(?: por favor| please)?[.! ]*$/i.test(text)
+    ? session.pendingTireRim : null;
+  const newSize = sizeDetails?.size || (regularRim ? `11R${regularRim}` : null);
+  const requestedRim = newSize ? null : findRimOnlySize(text);
   let quantityText = text;
   if (sizeDetails) {
     const { index, 0: matchedSize } = sizeDetails.match;
@@ -2102,15 +2109,6 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
     session.awaitingRadialPosition = false;
   }
 
-  if (!newSize && isRimOnlySize(text)) {
-    const reply = withInitialAssistantIntro(askPreciseSizeForRimReply(text, session), text, isFirstInteraction, session);
-    session.awaitingSizeForPosition = true;
-    session.history.push({ role: 'user', content: text });
-    session.history.push({ role: 'assistant', content: reply });
-    if (session.history.length > 6) session.history = session.history.slice(-6);
-    return reply;
-  }
-
   if (newSize) {
     session.awaitingOrderConfirmation = false;
     if (session.current.size && newSize !== session.current.size) {
@@ -2125,6 +2123,7 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
       session.current.pendingPositions = [];
     }
     session.awaitingSizeForPosition = false;
+    session.pendingTireRim = null;
     session.current.step = 'searching';
   }
 
@@ -2159,7 +2158,7 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
     session.awaitingQuantity = false;
     inputConsumedAsQuantity = true;
     console.log('[QTY DEFAULT]', JSON.stringify(session.requestedQtyByPosition));
-  } else if (session.awaitingQuantity && !newSize && !explicitPos) {
+  } else if (session.awaitingQuantity && !newSize && !requestedRim && !session.awaitingSizeForPosition && !explicitPos) {
     const bareQty = extractBareQuantity(text);
     if (bareQty) {
       setRequestedQty(session, getSelectionPositionKey(session), bareQty, session.lastShownSearchKey);
@@ -2190,13 +2189,13 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
   }
   const brandHit = requestedTireBrand(text);
   if (brandHit && !isPositionDeclineMessage) session.current.brand = brandHit;
-  if (pos && !newSize && !session.current.size) {
-    const reply = withInitialAssistantIntro(askSizeForPositionReply(pos, text, session), text, isFirstInteraction, session);
+  if (requestedRim || (!newSize && (session.awaitingSizeForPosition || (pos && !session.current.size)))) {
+    session.pendingTireRim = requestedRim || session.pendingTireRim;
     session.awaitingSizeForPosition = true;
-    session.history.push({ role: 'user', content: text });
-    session.history.push({ role: 'assistant', content: reply });
-    if (session.history.length > 6) session.history = session.history.slice(-6);
-    return reply;
+    const reply = session.pendingTireRim
+      ? askPreciseSizeForRimReply(session.pendingTireRim, text, session)
+      : askSizeForPositionReply(pos || session.current.position, text, session);
+    return sendCheckoutReply(withInitialAssistantIntro(reply, text, isFirstInteraction, session));
   }
 
   const cheapest = /económic|econom|cheapest|más barat|barata|menor precio|precio.?más.?bajo/i.test(text);
@@ -2379,7 +2378,9 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
       }
     } catch (err) {
       console.error('Inventory fetch error:', err.message);
-      inventoryContext = `\n\n[INVENTORY DATA: Error al obtener inventario. Invita a continuar por este mismo chat.]`;
+      deterministicReply = english
+        ? 'I could not verify the current prices or stock. Please try again in a moment.'
+        : 'No pude verificar los precios ni la disponibilidad en el inventario. Intenta de nuevo en un momento.';
     }
   }
 
