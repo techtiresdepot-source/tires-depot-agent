@@ -6,7 +6,7 @@ const { google } = require('googleapis');
 const { findDeltaParts, routeCatalog, deltaReply } = require('./delta-inventory');
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-const BOT_VERSION = '2026-12-10-filter-social-inquiries';
+const BOT_VERSION = '2026-12-10-tire-cart-service-quantities';
 console.log(`[BOT VERSION] ${BOT_VERSION}`);
 
 // ── Business rules ──────────────────────────────────────────────────────────
@@ -14,13 +14,14 @@ const BIZ = {
   taxRate: 0.07,
   mountStandard: 25,
   mountLarge: 35,
-  largeSizePrefixes: ['385', '425'],
+  largeMountSizes: ['385/65R22.5', '425/65R22.5'],
   valve: 5,           // optional — only if stem is worn/oxidized
   disposal: 10,        // optional — tire disposal when mounting with us
+  disposalBalloon: 25,
   creditSurcharge: 0.03, // 3% surcharge for credit card payments
   cashDiscount: false,   // no cash discount
   mountDiscount: 5,
-  balancing: 35,       // optional — only for steer/front tires
+  balancing: 35,       // optional when mounting with us
   freeDeliveryZone: 'área de Miami',
   weeklyDeliveryZone: 'West Palm Beach los jueves',
   phone: '+1 (786) 518-5105',  // public WhatsApp for social inquiries
@@ -537,45 +538,27 @@ function offersMounting(size) {
 
 function getMountCost(size) {
   if (!offersMounting(size)) return 0;
-  const prefix = (size||'').replace(/\D.*/,'').substring(0,3);
-  return BIZ.largeSizePrefixes.includes(prefix) ? BIZ.mountLarge : BIZ.mountStandard;
+  return BIZ.largeMountSizes.some(large => normalizeSize(large) === normalizeSize(size))
+    ? BIZ.mountLarge : BIZ.mountStandard;
 }
 
-function calcTotal(tire, qty, withMount, withValve=false, withDisposal=false, withBalancing=false) {
-  if (!offersMounting(tire.size)) { withMount = false; withDisposal = false; withBalancing = false; }
+function getDisposalCost(size) {
+  if (!offersMounting(size)) return 0;
+  return /^(?:425|445)\//.test(size) ? BIZ.disposalBalloon : BIZ.disposal;
+}
+
+function calcTotal(tire, qty, withMount, withValve=false, withDisposal=false) {
+  if (!offersMounting(tire.size)) withMount = false;
   const tireT     = tire.price * qty;
   const mc        = withMount                  ? getMountCost(tire.size) * qty : 0;
   const vc        = withValve                  ? BIZ.valve * qty : 0;
-  const disposal  = withDisposal && withMount  ? BIZ.disposal * qty : 0;
-  const balancing = withBalancing && withMount ? BIZ.balancing * qty : 0;
+  const disposal  = withDisposal && withMount  ? getDisposalCost(tire.size) * qty : 0;
   const disc      = withMount                  ? BIZ.mountDiscount * qty : 0;
   const tireTAfterDisc = tireT - disc;
   const taxBase        = tireTAfterDisc + vc;
   const tax            = taxBase * BIZ.taxRate;
-  const grand          = tireTAfterDisc + vc + tax + mc + disposal + balancing;
-  return { tireT, mc, vc, disposal, balancing, disc, tireTAfterDisc, tax, grand };
-}
-
-function formatQuote(tire, qty, withMount, withValve=false, withDisposal=false, withBalancing=false) {
-  const c   = calcTotal(tire, qty, withMount, withValve, withDisposal, withBalancing);
-  const fmt = n => `$${n.toFixed(2)}`;
-  const ml  = getMountCost(tire.size) === BIZ.mountLarge ? '$35/llanta (medida especial)' : '$25/llanta';
-  const lines = [
-    `🛞 *${qty}x ${tire.brand} ${tire.size}*`,
-    `   ${tire.name}`,
-    `   Llantas: ${fmt(c.tireT)}`,
-  ];
-  lines.push(`   Válvulas ($5/c): ${fmt(c.vc)}`);
-  if (withMount) {
-    lines.push(`   Monte (${ml}): ${fmt(c.mc)}`);
-    lines.push(`   Dto. por montar con nosotros: -${fmt(c.disc)}`);
-  }
-  lines.push(`   Tax FL (7%): ${fmt(c.tax)}`);
-  lines.push(`   ━━━━━━━━━━━━━━`);
-  lines.push(`   *TOTAL: ${fmt(c.grand)}*`);
-  if (!withMount) lines.push(`🚚 Free delivery — área de Miami`);
-  else lines.push(`📍 Centro de servicios: 9710 NW 114 Way Bay#1, Medley FL 33178 | Sin cita previa`);
-  return lines.join('\n');
+  const grand          = tireTAfterDisc + vc + tax + mc + disposal;
+  return { tireT, mc, vc, disposal, disc, tireTAfterDisc, tax, grand };
 }
 
 // ── Helpers to extract name, phone, email from free text ────────────────────
@@ -649,14 +632,6 @@ function setRequestedQty(session, posKey, qty, searchKey=null) {
   return true;
 }
 
-function getRequestedQty(session, posKey, searchKey=null) {
-  ensureQuantityState(session);
-  return (searchKey && session.requestedQtyBySearch?.[searchKey])
-    || session.requestedQtyByPosition[posKey]
-    || session.requestedQtyByPosition[DEFAULT_POSITION_KEY]
-    || 1;
-}
-
 const QUANTITY_WORDS = [
   'un|uno|una|one', 'dos|two', 'tres|three', 'cuatro|four', 'cinco|five',
   'seis|six', 'siete|seven', 'ocho|eight', 'nueve|nine', 'diez|ten',
@@ -709,17 +684,42 @@ function normalizeProductText(value='') {
     .trim();
 }
 
+function requestedTireBrand(text) {
+  const input = ` ${normalizeProductText(text)} `;
+  return KNOWN_BRANDS.find(brand => input.includes(` ${normalizeProductText(brand)} `));
+}
+
+function tireHasBrand(tire, brand) {
+  const wanted = normalizeProductText(brand);
+  const inventoryBrand = normalizeProductText(tire.brand);
+  return inventoryBrand ? inventoryBrand === wanted
+    : ` ${normalizeProductText(tire.name)} `.includes(` ${wanted} `);
+}
+
 function findSelection(text, tires) {
   if (!tires || tires.length === 0) return null;
+  const wantedBrand = requestedTireBrand(text);
   const isJustNumber = /^\s*\d+\s*$/.test(text);
   const pickMatch = text.match(/(?:número?|opción|el|la|#)\s*([1-9][0-9]?)(?:\s|$)/i)
     || (isJustNumber ? text.match(/(\d+)/) : null);
   if (pickMatch) {
     const idx = Number.parseInt(pickMatch[1], 10) - 1;
-    if (idx >= 0 && idx < tires.length) return { tire: tires[idx], idx, kind: 'index' };
+    if (idx >= 0 && idx < tires.length && (!wantedBrand || tireHasBrand(tires[idx], wantedBrand))) {
+      return { tire: tires[idx], idx, kind: 'index' };
+    }
   }
   const normalizedInput = normalizeProductText(text);
   const genericTokens = new Set(['steer','traction','trailer','position','all','tire','tires','llanta','llantas','quiero','necesito']);
+  if (wantedBrand) {
+    const matches = tires.map((tire, idx) => ({ tire, idx, kind: 'brand' }))
+      .filter(({ tire }) => tireHasBrand(tire, wantedBrand));
+    if (matches.length === 1) return matches[0];
+    const brandTokens = normalizeProductText(wantedBrand).split(' ');
+    return matches.find(({ tire }) => normalizeProductText(tire.name).split(' ').some(token =>
+      /[a-z]/.test(token) && /\d/.test(token) && !brandTokens.includes(token)
+      && normalizedInput.split(' ').includes(token)
+    )) || null;
+  }
   const brandIdx = tires.findIndex(t => {
     const brand = normalizeProductText(t.brand);
     const name = normalizeProductText(t.name);
@@ -849,7 +849,7 @@ function completedOrderReply(modalidad, text='', session=null) {
     : 'Gracias. Tu pedido quedó registrado. Puedes recogerlo en *12301 NW 116th Ave, Suite 106, Medley FL 33178*, Lun-Vie 9am-5pm o Sáb 9am-1pm.';
 }
 
-function cartSummary(session, text='') {
+function cartSummary(session, text='', showSubtotal=true) {
   const english = isEnglishMessage(text, session);
   const lines = (session.cartLines || []).filter(line => line.tire && line.qty);
   if (!lines.length) return english ? 'Your cart is empty.' : 'Tu carrito está vacío.';
@@ -858,15 +858,16 @@ function cartSummary(session, text='') {
   const subtotalUSD = new Intl.NumberFormat('en-US', {
     style: 'currency', currency: 'USD', minimumFractionDigits: 0, maximumFractionDigits: 2,
   }).format(subtotal);
-  return [
+  const summary = [
     title,
     ...lines.map((line, index) => {
       const position = line.position ? ` | ${line.position}` : '';
       const unit = english ? 'tire' : 'llanta';
       return `${index + 1}. ${line.qty}x ${line.tire.name || `${line.tire.brand} ${line.size}`}${position} | $${line.tire.price}/${unit}`;
     }),
-    `${english ? 'Subtotal before tax' : 'Subtotal antes de impuestos'}: ${subtotalUSD}`,
-  ].join('\n');
+  ];
+  if (showSubtotal) summary.push(`${english ? 'Subtotal before tax' : 'Subtotal antes de impuestos'}: ${subtotalUSD}`);
+  return summary.join('\n');
 }
 
 function removeCartLine(session, command={}) {
@@ -911,7 +912,7 @@ async function classifyCartReply(text, state, session) {
       model: 'claude-haiku-4-5-20251001',
       max_tokens: 100,
       temperature: 0,
-      system: 'Classify the customer response in a shopping-cart flow. Return JSON only with: {"action":"show_cart|add_item|remove_item|confirm_cart|unclear","targetIndex":null,"target":null,"targetType":"line|product|brand|position|null","hasItemDetails":false}. Understand natural language in Spanish or English. Use remove_item only when removal is requested; include line number in targetIndex or product/brand/position in target and identify targetType. Use add_item when they want another product. Use show_cart when they ask to see/review the order. Use confirm_cart only when they confirm the displayed cart is correct.',
+      system: 'Classify the customer response in a shopping-cart flow. Return JSON only with: {"action":"show_cart|add_item|remove_item|confirm_cart|finish_adding|unclear","targetIndex":null,"target":null,"targetType":"line|product|brand|position|null","hasItemDetails":false}. Understand natural language in Spanish or English. Use remove_item only when removal is requested; include line number in targetIndex or product/brand/position in target and identify targetType. Use add_item when they want another product. Use show_cart when they ask to see/review the order. Use confirm_cart only when they confirm the displayed cart is correct. Use finish_adding when they say their order is complete or that they do not want to add anything else.',
       messages: [{
         role: 'user',
         content: `State: ${state}\nLanguage: ${session.language || 'es'}\nCart: ${JSON.stringify(cart)}\nCustomer: ${text}`,
@@ -920,7 +921,7 @@ async function classifyCartReply(text, state, session) {
     const raw = response.content?.[0]?.text || '';
     const jsonMatch = raw.match(/\{[\s\S]*?\}/);
     const parsed = JSON.parse(jsonMatch?.[0] || '{}');
-    const allowed = new Set(['show_cart', 'add_item', 'remove_item', 'confirm_cart', 'unclear']);
+    const allowed = new Set(['show_cart', 'add_item', 'remove_item', 'confirm_cart', 'finish_adding', 'unclear']);
     const result = {
       action: allowed.has(parsed.action) ? parsed.action : 'unclear',
       targetIndex: Number.isInteger(parsed.targetIndex) ? parsed.targetIndex : null,
@@ -938,8 +939,97 @@ async function classifyCartReply(text, state, session) {
 
 function cartActionQuestion(text='', session=null) {
   return isEnglishMessage(text, session)
-    ? 'Would you like to add anything else, or should I show you your order?'
-    : '¿Quieres agregar algo más o te muestro tu pedido?';
+    ? 'Would you like to add anything else to your order?'
+    : '¿Quieres agregar algo más al pedido?';
+}
+
+function requestedFulfillment(text) {
+  const input = normalizeProductText(text);
+  if (/\b(?:monto|monte|montar|montaje|instalar|mount|install)\b/.test(input)
+      && !/\b(?:sin|no) (?:monte|montaje|mount|installation)\b/.test(input)) return 'monte';
+  if (/\b(?:delivery|envio|deliver)\b/.test(input)) return 'delivery';
+  if (/recoger|pickup|pick up|paso a buscar|me las llevo|llevarme|solo quiero las gomas/.test(input)) return 'pickup';
+  return null;
+}
+
+function serviceRates(lines, getPrice, unit) {
+  const prices = new Map();
+  for (const { size } of lines) {
+    const price = getPrice(size);
+    if (!price) continue;
+    if (!prices.has(price)) prices.set(price, new Set());
+    prices.get(price).add(size);
+  }
+  return Array.from(prices, ([price, sizes]) =>
+    `$${price}/${unit}${prices.size > 1 ? ` (${Array.from(sizes).join(', ')})` : ''}`
+  ).join(' · ');
+}
+
+function fulfillmentQuestion(text, session) {
+  const english = isEnglishMessage(text, session);
+  const rates = serviceRates(session.cartLines, getMountCost, english ? 'tire' : 'llanta');
+  if (!rates) return english
+    ? 'Would you prefer free delivery in the Miami area or pickup?'
+    : '¿Prefieres delivery gratis en el área de Miami o pasar a recogerlas?';
+  return english
+    ? `Mounting costs ${rates} and includes a $${BIZ.mountDiscount} discount on each tire mounted. Would you like mounting, free delivery in the Miami area, or pickup?`
+    : `El montaje cuesta ${rates} y recibes $${BIZ.mountDiscount} de descuento por cada llanta que montes. ¿Quieres montaje, delivery gratis en el área de Miami o recogida?`;
+}
+
+const MOUNT_SERVICE_QUESTIONS = {
+  valves: [`¿Quieres válvulas nuevas ($${BIZ.valve} por llanta)?`, `Would you like new valves ($${BIZ.valve} per tire)?`],
+  balance: [`¿Quieres balancear las llantas ($${BIZ.balancing} por llanta)?`, `Would you like tire balancing ($${BIZ.balancing} per tire)?`],
+  balanceQty: ['¿Cuántas llantas quieres balancear?', 'How many tires would you like balanced?'],
+};
+
+function finalCartReviewReply(text, session) {
+  session.awaitingCartConfirmation = true;
+  const english = isEnglishMessage(text, session);
+  const fulfillment = {
+    monte: english ? 'Mounting' : 'Montaje',
+    delivery: english ? 'Free delivery in the Miami area' : 'Delivery gratis en el área de Miami',
+    pickup: english ? 'Pickup' : 'Recogida en tienda',
+  };
+  const services = [fulfillment[session.modalidad]];
+  const options = session.mountServices;
+  if (options?.valves) services.push(english ? 'New valves' : 'Válvulas nuevas');
+  if (options?.disposal) services.push(english ? 'Old tire disposal' : 'Manejo de llantas viejas');
+  if (options?.balanceQty) services.push(english ? `Balancing: ${options.balanceQty}` : `Balanceo: ${options.balanceQty} llanta(s)`);
+  return `${cartSummary(session, text, false)}\n${services.join(' · ')}\n\n${cartReviewQuestion(text, session)}`;
+}
+
+function confirmedCartQuote(text, session) {
+  const english = isEnglishMessage(text, session);
+  const lines = session.cartLines.filter(line => line.tire && line.qty);
+  const { valves, disposal, balanceQty } = session.mountServices || {};
+  const mount = session.modalidad === 'monte';
+  const totals = { vc: 0, disc: 0, tax: 0, mc: 0, disposal: 0, grand: 0 };
+  const quote = [english ? '*QUOTE*' : '*COTIZACIÓN*'];
+  const money = value => `$${value.toFixed(2)}`;
+  for (const { tire, qty, size } of lines) {
+    const cost = calcTotal(tire, qty, mount, valves && offersMounting(size), disposal);
+    for (const key of Object.keys(totals)) totals[key] += cost[key];
+    quote.push(`🛞 ${qty}x ${tire.name || `${tire.brand} ${size}`} — ${money(cost.tireT)}`);
+  }
+  const balancing = mount ? (balanceQty || 0) * BIZ.balancing : 0;
+  if (totals.vc) quote.push(`${english ? 'Valves' : 'Válvulas'}: ${money(totals.vc)}`);
+  if (totals.mc) quote.push(`${english ? 'Mounting' : 'Montaje'}: ${money(totals.mc)}`);
+  if (totals.disc) quote.push(`${english ? 'Mounting discount' : 'Descuento por montaje'}: -${money(totals.disc)}`);
+  if (totals.disposal) quote.push(`${english ? 'Old tire disposal' : 'Manejo de llantas viejas'}: ${money(totals.disposal)}`);
+  if (balancing) quote.push(`${english ? 'Balancing' : 'Balanceo'} (${balanceQty}): ${money(balancing)}`);
+  quote.push(`Tax FL (7%): ${money(totals.tax)}`, `*TOTAL: ${money(totals.grand + balancing)}*`);
+  if (mount) quote.push(`📍 ${BIZ.serviceAddress} | ${english ? 'No appointment required' : 'Sin cita previa'}`);
+  if (session.modalidad === 'delivery') quote.push(english ? '🚚 Free delivery in the Miami area' : '🚚 Delivery gratis en el área de Miami');
+  if (session.modalidad === 'pickup') quote.push(`📦 ${BIZ.address}`);
+  quote.push('', english ? 'Do you confirm the order?' : '¿Confirmamos el pedido?');
+  session.lastQuoteTotal = (totals.grand + balancing).toFixed(2);
+  session.confirmedOrderLines = lines
+    .map(({ tire, qty, size, position }) => `${qty}x ${tire.brand} ${size}${position ? ' ' + position : ''}`)
+    .concat(balancing ? [`Balanceo: ${balanceQty} llanta(s)`] : [])
+    .join(' | ');
+  session.confirmedModalidad = session.modalidad;
+  session.awaitingOrderConfirmation = true;
+  return quote.join('\n');
 }
 
 function cartReviewQuestion(text='', session=null) {
@@ -1125,7 +1215,7 @@ function getLastSearch(session) {
   return [...session.searches].reverse().find(s => s.tires && s.tires.length > 0) || null;
 }
 
-function saveCurrentSearch(session) {
+function saveCurrentSearch(session, alternatives=false) {
   if (!session.current || !session.current.size || !session.current.tires || session.current.tires.length === 0) return;
   if (!session.searches) session.searches = [];
   const key = [session.current.size, session.current.position, session.current.origin, session.current.brand]
@@ -1137,6 +1227,7 @@ function saveCurrentSearch(session) {
     position: session.current.position,
     origin: session.current.origin,
     brand: session.current.brand,
+    alternatives,
     tires: session.current.tires,
   };
   if (existing >= 0) session.searches[existing] = entry;
@@ -1187,10 +1278,10 @@ DATOS DEL NEGOCIO:
 
 REGLAS DE PRECIOS:
 - Tax FL: 7% sobre llantas y válvulas. El monte, descuento y manejo de basura de llantas viejas NO llevan tax.
-- Monte: ${BIZ.mountStandard}/llanta estándar | ${BIZ.mountLarge}/llanta medidas 385 y 425
+- Monte: $${BIZ.mountStandard}/llanta estándar y 315/65R22.5 | $${BIZ.mountLarge}/llanta para ${BIZ.largeMountSizes.join(' y ')}.
 - Válvula: ${BIZ.valve}/llanta — OPCIONAL. Pregunta solo el precio, sin explicar cuándo aplica.
-- Manejo de basura de llantas viejas: ${BIZ.disposal}/llanta — OPCIONAL, solo cuando monta con nosotros.
-- Balanceo: ${BIZ.balancing}/llanta — OPCIONAL, solo para llantas Steer (delanteras), solo cuando monta con nosotros.
+- Desecho de llantas viejas: $${BIZ.disposal}/llanta regular o $${BIZ.disposalBalloon}/llanta balón 425 o 445. Es opcional y aplica cuando monta con nosotros.
+- Balanceo: ${BIZ.balancing}/llanta — opcional para cualquier posición cuando monta con nosotros.
 - Descuento: -${BIZ.mountDiscount}/llanta al montar con nosotros — se descuenta del precio de la llanta, por lo que también reduce la base del tax
 - Free delivery en el área de Miami. Otros condados tienen costo adicional.
 - Cobertura de delivery: solo área de Miami. Los jueves vamos hasta West Palm Beach. Fuera de esa cobertura NO ofrezcas delivery, NO ofrezcas "otra opción" y NO preguntes nada más. Si el cliente pide asesor, transfiere a asesor.
@@ -1237,8 +1328,8 @@ PASO 3 — BÚSQUEDA DE LLANTAS:
 - Si mencionan marca → filtra por esa marca SOLO cuando está claramente asociada a esa posición. Ejemplo: 'Firestone delantera y 8 traseras' → Firestone SOLO para delantera, para traseras NO hay filtro de marca. Si el [INVENTORY DATA] no trae filtro de marca, muestra TODAS las marcas disponibles.
 - Si mencionan origen (americanas, vietnamitas, brasileñas, japonesas, indias, camboyanas, etc.) → filtra por el país en el nombre del producto. El filtro de origen aplica SOLO a la búsqueda donde el cliente lo mencionó. Si [INVENTORY DATA] dice 'Sin filtro de origen' → muestra TODAS las marcas disponibles sin filtrar por país, aunque el cliente haya pedido americanas en una búsqueda anterior.
 - Cuando el cliente elige llantas para VARIAS POSICIONES → la cotización final debe incluir TODOS los grupos. El tag [BÚSQUEDAS EN SESIÓN] muestra todas las búsquedas. Usa esos datos para presentar una cotización completa con cada grupo detallado y un total general.
-- Hay 3 opciones EXCLUYENTES. Cuando el cliente haya seleccionado marca y cantidad → SIEMPRE pregunta ANTES de mostrar la cotización final: "¿Montas con nosotros (-$5/llanta), prefieres delivery gratis en el área de Miami o pasas a recogerlas?"
-  1. *Monta con nosotros* → descuento -$5/llanta, incluye monte en cotización, pregunta válvulas ($5/c) y manejo de llantas viejas ($10/c)
+- Las opciones de entrega son excluyentes. El sistema pregunta la modalidad cuando el cliente termina de agregar llantas.
+  1. *Monta con nosotros* → indica el precio del monte por medida y el descuento de $${BIZ.mountDiscount} por llanta montada. Ofrece válvulas, desecho según la medida y balanceo en ese orden cuando corresponda.
   2. *Free delivery* → sin monte, sin descuento de monte, free delivery área de Miami
   3. *Pickup* → sin monte, sin descuento, el cliente recoge en tienda
 - NUNCA incluyas monte en la cotización si el cliente no confirmó explícitamente que va a montar.
@@ -1271,10 +1362,7 @@ PASO 5 — OFERTA DE EMAIL (solo si [OFFER_EMAIL]):
 FORMATO LISTA:
 N. *Producto exacto* — $precio/llanta | stock unidades | Posición
 No incluyas precio de monte en las opciones de llantas. El precio de monte se muestra solo después si el cliente elige montar con nosotros.
-Después pregunta cuántas llantas necesita y cómo prefiere recibirlas. Hay 3 opciones EXCLUYENTES:
-1. Monta con nosotros → descuento -$5/llanta, pregunta válvulas y disposición de llantas viejas
-2. Delivery gratis → área de Miami, sin descuento, sin preguntar disposición
-3. Pickup → pasa a recoger al local, sin descuento, sin delivery
+Tras elegir un producto, pide la cantidad cuando falte. El sistema ofrece la modalidad y los servicios cuando el cliente termina de agregar productos.
 
 ESTILO:
 - Responde en el mismo idioma del cliente. Español por defecto. Inglés solo si el mensaje completo del cliente está claramente en inglés. Si el cliente escribe en español pero menciona un nombre propio en inglés como "American First Finance", responde en español.
@@ -1296,7 +1384,7 @@ ESTILO:
 - Si una posición tiene varias opciones (ej: 2 Firestone diferentes), el cliente DEBE elegir cuál antes de continuar. No tomes la primera por defecto.
 - Steer, traction, trailer y all position son posiciones independientes. Antes de pedir modalidad, cotizar o confirmar, debe existir una selección propia para CADA posición consultada. "All position" NUNCA significa trailer.
 - Un pedido puede contener múltiples líneas con diferentes tamaños, posiciones y marcas, incluso dos productos distintos de la misma posición. Conserva cada combinación seleccionada con su propia cantidad; nunca reemplaces una línea anterior solo porque comparte posición o tamaño.
-- Después de completar una línea, pregunta si quiere agregar algo más o ver su pedido. Al mostrar el carrito, permite agregar o quitar líneas. Solo cuando el cliente confirme que el carrito está correcto pregunta por monte, delivery o pickup y genera la cotización.
+- Después de completar una línea, pregunta si quiere agregar algo más. El sistema pregunta la modalidad y los servicios antes de mostrar el carrito para revisión y calcula el total tras la confirmación.
 - Las respuestas del flujo de carrito se clasifican por intención con IA (mostrar, agregar, quitar, confirmar o aclarar). No mantengas listas de sinónimos para esas acciones; el código determinista solo valida y ejecuta la acción estructurada.
 - Si el cliente descarta una posición (por ejemplo, consiguió las steer más baratas en otro lugar), márcala como descartada: no vuelvas a pedir una elección para esa posición y no la incluyas en la cotización. Continúa únicamente con las posiciones que sí comprará.
 - No adivines cambios ambiguos del carrito. Para agregar o quitar productos, el cliente debe identificar claramente la línea, marca, producto o posición. Si no está claro, pide que lo especifique.
@@ -1596,6 +1684,74 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
     }
   }
 
+  const fulfillment = requestedFulfillment(text);
+  const english = isEnglishMessage(text, session);
+  const sendCheckoutReply = reply => {
+    session.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
+    if (session.history.length > 6) session.history = session.history.slice(-6);
+    return reply;
+  };
+
+  if (session.mountServiceStep) {
+    const step = session.mountServiceStep;
+    const answer = normalizeProductText(text);
+    const yes = /^(?:si|yes|claro|dale|ok)\b/.test(answer);
+    const no = /^(?:no|sin balanceo)\b/.test(answer);
+    const options = session.mountServices;
+    const question = key => {
+      if (key !== 'disposal') return MOUNT_SERVICE_QUESTIONS[key][english ? 1 : 0];
+      const rates = serviceRates(session.cartLines, getDisposalCost, english ? 'tire' : 'llanta');
+      return english
+        ? `Would you like us to dispose of your old tires (${rates})?`
+        : `¿Quieres que nos encarguemos de tus llantas viejas (${rates})?`;
+    };
+    if (step === 'balanceQty') {
+      const max = session.cartLines.reduce((sum, line) => sum + (offersMounting(line.size) ? line.qty : 0), 0);
+      const amount = no || answer === '0' ? 0
+        : /^(?:todas|all)(?:\b|$)/.test(answer) ? max
+        : (extractBareQuantity(answer.replace(/^(?:las|los|the) /, '')) || extractGeneralQuantity(answer));
+      // A service quantity never reaches the product-option parser.
+      if (amount === null || amount > max) {
+        const limit = english ? `You can balance up to ${max} tires.` : `Puedes balancear hasta ${max} llantas.`;
+        return sendCheckoutReply(`${limit} ${question(step)}`);
+      }
+      options.balanceQty = amount;
+      session.mountServiceStep = null;
+    } else {
+      if (!yes && !no) return sendCheckoutReply(question(step));
+      if (step === 'valves') {
+        options.valves = yes;
+        session.mountServiceStep = 'disposal';
+      } else if (step === 'disposal') {
+        options.disposal = yes;
+        session.mountServiceStep = 'balance';
+      } else {
+        session.mountServiceStep = yes ? 'balanceQty' : null;
+      }
+    }
+    return sendCheckoutReply(session.mountServiceStep
+      ? question(session.mountServiceStep)
+      : finalCartReviewReply(text, session));
+  }
+
+  if (session.awaitingFulfillment || (session.awaitingCartAction && fulfillment && !findTireSize(text))) {
+    if (!fulfillment) return sendCheckoutReply(fulfillmentQuestion(text, session));
+    if (fulfillment === 'monte' && !session.cartLines.some(line => offersMounting(line.size))) {
+      return sendCheckoutReply(english
+        ? 'Mounting is unavailable for these tires. Would you prefer delivery or pickup?'
+        : 'Para estas llantas ofrecemos delivery gratis en el área de Miami o recogida. ¿Cuál prefieres?');
+    }
+    session.awaitingCartAction = false;
+    session.awaitingFulfillment = false;
+    session.modalidad = fulfillment;
+    session.mountServices = { valves: false, disposal: false, balanceQty: 0 };
+    if (fulfillment === 'monte') {
+      session.mountServiceStep = 'valves';
+      return sendCheckoutReply(MOUNT_SERVICE_QUESTIONS.valves[english ? 1 : 0]);
+    }
+    return sendCheckoutReply(finalCartReviewReply(text, session));
+  }
+
   const cartIntent = session.awaitingCartAction || session.awaitingCartConfirmation
     ? await classifyCartReply(
         text,
@@ -1605,6 +1761,11 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
     : null;
 
   if (session.awaitingCartAction) {
+    if (cartIntent.action === 'finish_adding' || /^(?:no|no gracias|no thank you)[.! ]*$/i.test(text)) {
+      session.awaitingCartAction = false;
+      session.awaitingFulfillment = true;
+      return sendCheckoutReply(fulfillmentQuestion(text, session));
+    }
     if (cartIntent.action === 'remove_item') {
       const removed = removeCartLine(session, cartIntent);
       const reply = removed
@@ -1648,6 +1809,12 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
       const reply = removed
         ? `${cartSummary(session, text)}\n\n${cartReviewQuestion(text, session)}`
         : `${cartSummary(session, text)}\n\n${isEnglishMessage(text, session) ? 'Tell me which line number or brand you want to remove.' : 'Dime qué número de línea o marca quieres quitar.'}`;
+      if (removed && session.modalidad && session.cartLines.length > 0) {
+        session.awaitingCartConfirmation = false;
+        session.awaitingFulfillment = true;
+        session.modalidad = null;
+        return sendCheckoutReply(`${cartSummary(session, text)}\n\n${fulfillmentQuestion(text, session)}`);
+      }
       session.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
       if (session.history.length > 6) session.history = session.history.slice(-6);
       return reply;
@@ -1663,13 +1830,15 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
         return reply;
       }
       session.awaitingCartConfirmation = false;
-      session.cartConfirmed = true;
-      const reply = isEnglishMessage(text, session)
-        ? 'Will you mount with us (-$5/tire), use free delivery in the Miami area, or pick them up?'
-        : '¿Montas con nosotros (-$5/llanta), prefieres delivery gratis en el área de Miami o pasas a recogerlas?';
-      session.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
-      if (session.history.length > 6) session.history = session.history.slice(-6);
-      return reply;
+      if (!session.modalidad) {
+        session.awaitingFulfillment = true;
+        return sendCheckoutReply(fulfillmentQuestion(text, session));
+      }
+      return sendCheckoutReply(confirmedCartQuote(text, session));
+    }
+    if (cartIntent.action === 'add_item') {
+      session.modalidad = null;
+      session.confirmedModalidad = null;
     }
     if (cartIntent.action === 'add_item' && !cartIntent.hasItemDetails) {
       session.awaitingCartConfirmation = false;
@@ -1680,8 +1849,10 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
       if (session.history.length > 6) session.history = session.history.slice(-6);
       return reply;
     }
-    if (cartIntent.action === 'show_cart' || cartIntent.action === 'unclear') {
-      const reply = `${cartSummary(session, text)}\n\n${cartReviewQuestion(text, session)}`;
+    if (cartIntent.action === 'show_cart' || cartIntent.action === 'unclear' || cartIntent.action === 'finish_adding') {
+      const reply = session.modalidad
+        ? finalCartReviewReply(text, session)
+        : `${cartSummary(session, text)}\n\n${cartReviewQuestion(text, session)}`;
       session.history.push({ role: 'user', content: text }, { role: 'assistant', content: reply });
       if (session.history.length > 6) session.history = session.history.slice(-6);
       return reply;
@@ -1857,16 +2028,6 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
     return reply;
   }
 
-  // ── Detect delivery modalidad ────────────────────────────────────────────
-  if (/\bmonte\b|\bmontar\b|monta con nosotros/i.test(text) && !/sin monte|no monte/i.test(text)) {
-    session.modalidad = 'monte';
-  } else if (/\bdelivery\b|\benvio\b|\benvío\b|\bdeliver\b/i.test(text)) {
-    session.modalidad = 'delivery';
-  } else if (/recoger|pickup|\bpaso\b|paso a buscar|me las llevo|llevarme|solo quiero las gomas|solo quiero llevarme/i.test(text)) {
-    session.modalidad = 'pickup';
-  }
-  if (session.modalidad) console.log(`[MODALIDAD] ${session.modalidad} | "${text.substring(0,50)}"`);
-
   // ── Detect tire search params ─────────────────────────────────────────────
   const sizeDetails = findTireSize(text);
   const newSize = sizeDetails?.size;
@@ -2011,6 +2172,8 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
       session.current.pendingPositions = allPositions.slice(1);
     }
   }
+  const brandHit = requestedTireBrand(text);
+  if (brandHit && !isPositionDeclineMessage) session.current.brand = brandHit;
   if (pos && !newSize && !session.current.size) {
     const reply = withInitialAssistantIntro(askSizeForPositionReply(pos, text, session), text, isFirstInteraction, session);
     session.awaitingSizeForPosition = true;
@@ -2018,13 +2181,6 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
     session.history.push({ role: 'assistant', content: reply });
     if (session.history.length > 6) session.history = session.history.slice(-6);
     return reply;
-  }
-
-  const brandHit = KNOWN_BRANDS.find(b => text.toLowerCase().includes(b.toLowerCase()));
-  if (brandHit) {
-    const multiPosition = qtyPosMatches.length > 1;
-    session.current.brand = brandHit;
-    session.current.brandOnlyForCurrent = multiPosition;
   }
 
   const cheapest = /económic|econom|cheapest|más barat|barata|menor precio|precio.?más.?bajo/i.test(text);
@@ -2060,7 +2216,12 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
   let deterministicReply = '';
   const inventoryReplyParts = [];
   let shownOptionCount = 0;
-  const hasNewSearchTrigger = sizeMatch || pos || /all.?position|todas.?posicion/i.test(text) ||
+  const brandNeedsSearch = brandHit && !tiresForNamedQty.some(tire => tireHasBrand(tire, brandHit));
+  if (brandNeedsSearch && !pos && !newSize) {
+    session.current.position = session.searches.find(search => search.key === session.lastShownSearchKey)?.position
+      || session.current.position;
+  }
+  const hasNewSearchTrigger = sizeMatch || pos || brandNeedsSearch || /all.?position|todas.?posicion/i.test(text) ||
     Object.keys(session.requestedQtyByPosition||{}).some(k =>
       POSITION_KEYWORDS[k]?.some(kw => text.toLowerCase().includes(kw))
     );
@@ -2072,14 +2233,8 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
     session.current.shownPositions = [];
     try {
       await fetchAllInventory();
-      if (!session.current.searchCount) session.current.searchCount = 0;
-      const isFirstPosition = session.current.searchCount === 0;
-      const brandForSearch = session.current.brandOnlyForCurrent && !isFirstPosition
-        ? null
-        : session.current.brand;
-      session.current.searchCount++;
-
-      console.log(`[FILTER] size=${session.current.size} pos=${session.current.position} origin=${session.current.origin} brand=${brandForSearch} (isFirst=${isFirstPosition})`);
+      const brandForSearch = session.current.brand;
+      console.log(`[FILTER] size=${session.current.size} pos=${session.current.position} origin=${session.current.origin} brand=${brandForSearch}`);
       const tires = filterTires(session.current.size, session.current.position, brandForSearch, session.current.origin);
       session.current.tires = tires;
 
@@ -2120,7 +2275,6 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
           session.current.position = nextPos;
           session.current.origin   = null;
           session.current.brand    = null;
-          session.current.brandOnlyForCurrent = false;
 
           const nextTires = filterTires(session.current.size, nextPos, null, null);
           if (nextTires.length > 0) {
@@ -2156,18 +2310,13 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
         if (tiresNoBrand.length > 0) {
           session.current.tires = tiresNoBrand;
           const list = tiresNoBrand.map((t,i) => formatInventoryOption(t, i, isTruckRetry)).join('\n');
-          const brandInAlts = tiresNoBrand.some(t => (t.brand||'').toLowerCase() === brandForSearch.toLowerCase());
-          const altNote = brandInAlts
-            ? `No hay ${brandForSearch} en ese modelo exacto, pero SÍ hay OTRO MODELO de ${brandForSearch} en la lista — DESTÁCALO PRIMERO. Otras marcas también disponibles.`
-            : `No hay ${brandForSearch} disponible en esa medida/posición. Muestra alternativas.`;
+          const altNote = `No hay ${brandForSearch} disponible en esa medida/posición.`;
           inventoryContext = `\n\n[INVENTORY DATA: ${altNote} Opciones en ${session.current.size}${session.current.position?' pos:'+session.current.position:''} (${tiresNoBrand.length}):\n${list}]`;
-          inventoryReplyParts.push(list);
+          inventoryReplyParts.push(`${english
+            ? `${brandForSearch} is unavailable in this size and position. Available alternatives:`
+            : `No hay ${brandForSearch} en esta medida y posición. Alternativas disponibles:`}\n${list}`);
           shownOptionCount += tiresNoBrand.length;
-          saveCurrentSearch(session);
-          const qtyKey = session.current.position || DEFAULT_POSITION_KEY;
-          if (!session.requestedQtyByPosition[qtyKey] && !session.requestedQtyByPosition[DEFAULT_POSITION_KEY]) {
-            session.awaitingQuantity = true;
-          }
+          saveCurrentSearch(session, true);
         } else {
           session.current.tires = [];
           session.awaitingQuantity = false;
@@ -2183,7 +2332,6 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
           session.current.position = nextPos;
           session.current.origin   = null;
           session.current.brand    = null;
-          session.current.brandOnlyForCurrent = false;
 
           const nextTires = filterTires(session.current.size, nextPos, null, null);
           if (nextTires.length > 0) {
@@ -2202,7 +2350,6 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
         session.current.position = null;
         session.current.origin   = null;
         session.current.brand    = null;
-        session.current.brandOnlyForCurrent = false;
         if (inventoryReplyParts.length > 0) {
           if (shownOptionCount > 1) session.awaitingQuantity = false;
           deterministicReply = `${inventoryReplyParts.join('\n\n')}\n\n${inventoryFollowupQuestion(shownOptionCount, text, session)}`;
@@ -2262,7 +2409,7 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
     console.log(`[SELECTION] posKey=${posKey} tire=${selectedOption.tire.brand} idx=${selectedOption.idx} kind=${selectedOption.kind}`);
 
     let pendingSearch = getNextUnselectedSearch(session);
-    while (pendingSearch?.tires?.length === 1) {
+    while (pendingSearch?.tires?.length === 1 && !pendingSearch.alternatives) {
       const pendingPosKey = pendingSearch.position || DEFAULT_POSITION_KEY;
       session.selectedTires[pendingPosKey] = pendingSearch.tires[0];
       session.selectedTiresBySearch[pendingSearch.key] = pendingSearch.tires[0];
@@ -2424,132 +2571,7 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
     return reply;
   }
 
-  // ── Build quote ───────────────────────────────────────────────────────────
-  let quoteContext = '';
-  let directQuoteReply = '';
-  const wantsQuote = /cuanto|precio|total|costo|quote|how much|desglose|calcul|cotiz/i.test(text);
-
-  const lastSearch = getLastSearch(session);
-  const availableTires = session.current.tires.length > 0 ? session.current.tires : (lastSearch ? lastSearch.tires : []);
-
-  // Generate combined quote whenever delivery mode is known and multiple searches exist
-  const hasDeliveryChoice = !!(session.confirmedModalidad || session.modalidad);
-  const isConfirmationMsg  = !!extractEmail(text); // message with customer data
-  const wantsFullQuote = !isConfirmationMsg && (hasDeliveryChoice 
-    || /cotiz|total|cuanto|precio|quote|how much|desglose|\bmonte\b|\bmontar\b|delivery|recoger|pickup|paso a|llevarme|envio|envío/i.test(text));
-  console.log(`[QUOTE CHECK] wantsFullQuote=${wantsFullQuote} searches=${session.searches?.length} hasDelivery=${hasDeliveryChoice} isConfirm=${isConfirmationMsg} logged=${session.logged}`);
-  const relevantSearches = (session.searches || []).filter(search =>
-    search.position || !(session.searches || []).some(other =>
-      other !== search && other.position && other.size === search.size
-    )
-  );
-  const resolvedSearches = relevantSearches.filter(s => {
-    const posKey = s.position || DEFAULT_POSITION_KEY;
-    return !!session.selectedTiresBySearch?.[s.key] || !!session.declinedPositions?.[posKey];
-  });
-  const allSearchesResolved = relevantSearches.length > 0
-    && resolvedSearches.length === relevantSearches.length;
-  const activeCartLines = (session.cartLines || []).filter(line => line.tire);
-  const allCartLinesHaveQty = activeCartLines.length > 0 && activeCartLines.every(line => line.qty);
-
-  if (wantsFullQuote && allSearchesResolved && allCartLinesHaveQty && activeCartLines.length > 1) {
-    const combinedLines = ['*COTIZACION COMPLETA*'];
-    let grandTotal = 0;
-    const mount    = session.modalidad === 'monte';
-    const valve    = /válvula|valvula|valve|stem/i.test(text);
-    const disposal = /basura|disposal|dispos|llantas viejas/i.test(text);
-
-    let totalTires = 0, totalTax = 0, totalMount = 0;
-    session.cartLines.filter(line => line.tire && line.qty).forEach(line => {
-      const tire = line.tire;
-      const qty = line.qty;
-      const position = line.position;
-      console.log(`[COMBINED TIRE] search=${line.searchKey} pos=${position || 'default'} using=${tire.brand}`);
-      const c = calcTotal(tire, qty, mount, valve, disposal);
-      const lineTotal = tire.price * qty;
-      totalTires += lineTotal;
-      totalTax   += c.tax;
-      totalMount += c.mc;
-      combinedLines.push(`🛞 *${qty}x ${tire.brand} ${tire.size}${position?' '+position:''}*\n   $${tire.price}/llanta × ${qty} = $${lineTotal.toFixed(2)}`);
-    });
-    const taxBase = totalTires;
-    const computedTax = taxBase * BIZ.taxRate;
-    grandTotal = totalTires + computedTax + totalMount;
-    combinedLines.push(`   ━━━━━━━━━━━━━━`);
-    combinedLines.push(`   Subtotal llantas: $${totalTires.toFixed(2)}`);
-    combinedLines.push(`   Tax FL (7%): $${computedTax.toFixed(2)}`);
-    if (mount) combinedLines.push(`   Monte: $${totalMount.toFixed(2)}`);
-    combinedLines.push(`   ━━━━━━━━━━━━━━`);
-    combinedLines.push(`*TOTAL: $${grandTotal.toFixed(2)}*`);
-    const modalForQuote = session.modalidad || session.confirmedModalidad;
-    if (modalForQuote === 'monte') {
-      combinedLines.push(`📍 Centro de servicios: 9710 NW 114 Way Bay#1, Medley FL 33178 | Sin cita previa`);
-    } else if (modalForQuote === 'pickup') {
-      combinedLines.push(`📦 Pickup en tienda: 12301 NW 116th Ave, Suite 106, Medley FL 33178 | Lun–Vie 9am–5pm | Sáb 9am–1pm`);
-    } else {
-      combinedLines.push(`🚚 Free delivery — área de Miami`);
-    }
-    session.lastQuoteTotal = grandTotal.toFixed(2);
-    // Snapshot order lines with correct qty/brand at quote time
-    session.confirmedOrderLines = session.cartLines
-      .filter(line => line.tire && line.qty)
-      .map(line => `${line.qty}x ${line.tire.brand} ${line.tire.size}${line.position ? ' ' + line.position : ''}`)
-      .join(' | ');
-    session.confirmedModalidad = session.modalidad || 'pendiente';
-    console.log(`[COMBINED TOTAL] $${session.lastQuoteTotal} | lines=${session.confirmedOrderLines} | modalidad=${session.confirmedModalidad}`);
-    const quoteText = combinedLines.join('\n');
-    session.lastCombinedQuote = quoteText; // cache for re-injection
-    quoteContext = '\n\n[QUOTE — presenta esta cotización al cliente y pregunta si confirma:\n' + quoteText + ']';
-    directQuoteReply = `${quoteText}\n\n${isEnglishMessage(text, session) ? 'Do you confirm the order?' : '¿Confirmamos el pedido?'}`;
-
-  } else if (availableTires.length > 0 && hasDeliveryChoice && (selectedOption || Object.values(session.selectedTires || {}).some(Boolean))) {
-    const posKey = getSelectionPositionKey(session);
-    const quoteSearch = session.searches.find(search => search.key === session.lastShownSearchKey)
-      || getLastSearch(session);
-    const tire   = (quoteSearch && session.selectedTiresBySearch?.[quoteSearch.key]) || selectedOption?.tire;
-    const qty    = getRequestedQty(session, posKey, quoteSearch?.key);
-    const mount    = session.modalidad === 'monte';
-    const valve    = /válvula|valvula|valve|stem/i.test(text);
-    const disposal = /basura|disposal|dispos|llantas viejas|old tires/i.test(text);
-    if (qty >= 1 && qty <= 24) {
-      const quoteStr = formatQuote(tire, qty, mount);
-      // Extract total from quote for later logging
-      const totalMatch = quoteStr.match(/TOTAL: \$([\d.]+)/);
-      if (totalMatch) session.lastQuoteTotal = totalMatch[1];
-      quoteContext = `\n\n[QUOTE:\n${quoteStr}]`;
-      session.confirmedOrderLines = `${qty}x ${tire.brand} ${tire.size}`;
-      session.confirmedModalidad = session.modalidad;
-      directQuoteReply = `${quoteStr}\n\n${isEnglishMessage(text, session) ? 'Do you confirm the order?' : '¿Confirmamos el pedido?'}`;
-    }
-  }
-
-  // Re-inject cached quote if delivery known, no new quote generated, and order not yet confirmed
-  if (!quoteContext && allSearchesResolved && (session.confirmedModalidad || session.modalidad) && session.lastCombinedQuote && !session.logged && !session.promoAnswered && !isConfirmationMsg) {
-    quoteContext = '\n\n[QUOTE:\n' + session.lastCombinedQuote + ']';
-    directQuoteReply = `${session.lastCombinedQuote}\n\n${isEnglishMessage(text, session) ? 'Do you confirm the order?' : '¿Confirmamos el pedido?'}`;
-    console.log('[QUOTE REINJECTED]');
-  }
-
-  if (directQuoteReply) {
-    session.awaitingOrderConfirmation = true;
-    session.history.push({ role: 'user', content: text });
-    session.history.push({ role: 'assistant', content: directQuoteReply });
-    if (session.history.length > 6) session.history = session.history.slice(-6);
-    return directQuoteReply;
-  }
-
-  // ── Email offer ───────────────────────────────────────────────────────────
-  let emailOffer = '';
-  if (!session.emailOffered && !session.email && quoteContext) {
-    emailOffer = '\n[OFFER_EMAIL]';
-    session.emailOffered = true;
-  }
-
-  // ── Searches summary ──────────────────────────────────────────────────────
-  const searchesSummary = '';
-
-  // ── Send assistant request ────────────────────────────────────────────────
-  const userMessage = text + contactContext + needsPhone + searchesSummary + inventoryContext + quoteContext + emailOffer;
+  const userMessage = text + contactContext + needsPhone + inventoryContext;
 
   session.history.push({ role:'user', content: userMessage });
   if (session.history.length > 6) session.history = session.history.slice(-6);
@@ -2565,28 +2587,6 @@ async function handleMessage(userId, incomingText, platform, socialBrand) {
 
   const reply = withInitialAssistantIntro(response.content[0].text, text, isFirstInteraction, session);
   session.history.push({ role:'assistant', content: reply });
-  // Extract total, order lines and modalidad from assistant reply
-  const replyTotalMatch = reply.match(/TOTAL[^$]*\$([\d,]+\.\d{2})/i);
-  if (replyTotalMatch) {
-    session.lastQuoteTotal = replyTotalMatch[1].replace(/,/g,'');
-    console.log(`[TOTAL CAPTURED] $${session.lastQuoteTotal}`);
-  }
-  // Extract order lines: "Nx Brand Size Position" patterns
-  const replyLineMatches = [...reply.matchAll(/(\d+)x\s+([\w\s]+?)\s+(\d{2,3}[\d\/R.]+\w*)\s*(Steer|Traction|Trailer|All Position)?/gi)];
-  if (replyLineMatches.length > 0) {
-    session.confirmedOrderLines = replyLineMatches
-      .map(m => `${m[1]}x ${m[2].trim()} ${m[3]}${m[4]?' '+m[4]:''}`.trim())
-      .join(' | ');
-    console.log(`[LINES CAPTURED] ${session.confirmedOrderLines}`);
-  }
-  // Capture modalidad from reply text
-  if (/pickup|recoger|recogerlas/i.test(reply)) session.confirmedModalidad = 'pickup';
-  else if (/delivery|entreg/i.test(reply))        session.confirmedModalidad = 'delivery';
-  else if (/monte|montar|instalac/i.test(reply))  session.confirmedModalidad = 'monte';
-  if (session.confirmedModalidad) console.log(`[MODALIDAD CAPTURED] ${session.confirmedModalidad}`);
-
-
-
   return reply;
 }
 
